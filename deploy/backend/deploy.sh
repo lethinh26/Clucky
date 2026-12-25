@@ -59,6 +59,10 @@ if [[ "$ACTION" == apply ]]; then
     else
       mv "$incoming/config-repo" "$ROOT/configs/$configuration"
     fi
+    # Only the tracked YAML snapshot is bind-mounted. Its parent remains private.
+    snapshot="$ROOT/configs/$configuration"
+    chmod 755 "$snapshot"
+    find "$snapshot" -maxdepth 1 -type f -name '*.yml' -exec chmod 644 {} +
   )
   mv "$incoming" "$ROOT/releases/$RELEASE_ID"
 else
@@ -70,7 +74,27 @@ on_failure() {
   local code=$?
   trap - ERR
   printf 'Backend release failed. Data/backup retained; do not down -v or reset Flyway. Review health and schema compatibility before rollback.\n' >&2
-  compose ps >&2 || true
+  compose ps -a >&2 || true
+  # Keep stack traces and private environment values off the Actions log.
+  for service in "${ALL_DEPLOY_SERVICES[@]}"; do
+    compose logs --no-log-prefix --tail 300 "$service" 2>/dev/null | python3 -c '
+import re, sys
+text = sys.stdin.read()
+markers = ("password authentication failed", "too many clients", "connection refused",
+           "Connection timed out", "checksum mismatch", "Failed to bind properties",
+           "could not resolve placeholder", "migration failed", "schema-validation", "does not exist",
+           "authentication failed", "already exists", "permission denied", "out of memory", "NOAUTH",
+           "JWT_SECRET", "Unable to obtain connection", "Config Server", "database system is starting up",
+           "relation", "not-null constraint", "duplicate key", "No qualifying bean", "Migrations have failed",
+           "Unsupported Database", "could not initialize class", "Invalid configuration", "Failed to configure a DataSource")
+causes = re.findall(r"(?:Caused by: |^)(?:[a-zA-Z0-9_$.]+\.)?([A-Za-z0-9_$]+(?:Exception|Error))\b", text, re.M)
+if causes or "Application run failed" in text or "APPLICATION FAILED" in text or "Traceback" in text:
+    print(sys.argv[1], "causes:", list(dict.fromkeys(causes))[-10:], "signals:",
+          [x for x in markers if x.lower() in text.lower()], "codes:",
+          sorted(set(re.findall(r"(?:SQL State\s*: |SQLSTATE\[)([A-Z0-9]{5})", text))),
+          "beans:", sorted(set(re.findall(r"bean with name \x27([A-Za-z0-9_.]+)\x27", text)))[:10])
+' "$service" >&2 || true
+  done
   exit "$code"
 }
 trap on_failure ERR
@@ -111,6 +135,9 @@ mv "$backup.tmp" "$backup"
 printf 'PostgreSQL backup: %ss\n' "$SECONDS"
 SECONDS=0
 activate 240 config-server
+if [[ "$ACTION" == apply ]]; then
+  compose exec -T config-server sh -ec 'for file in /config-repo/application.yml /config-repo/application-prod.yml /config-repo/*.yml; do test -r "$file"; done'
+fi
 activate 240 discovery-server
 business=()
 for service in "${ALL_DEPLOY_SERVICES[@]}"; do
