@@ -6,8 +6,18 @@ VPS_WORKDIR=${VPS_WORKDIR:-/opt/clucky}
 ROOT="$VPS_WORKDIR/backend"
 ACTION=${1:-}
 RELEASE_ID=${2:-}
-SERVICES=(config-server discovery-server identity-service catalog-store-service cart-order-service payment-service promotion-loyalty-service shipping-service notification-service review-report-service audit-service api-gateway)
-ALL_DEPLOY_SERVICES=("${SERVICES[@]}" ai-assistant-service)
+tools=$(dirname "$0")
+if [[ ! -f "$tools/release_probe.py" ]]; then tools="$tools/.."; fi
+mapfile -t SERVICES < <(cd "$tools" && python3 -c 'from release_probe import JAVA; print(*JAVA, sep="\n")')
+mapfile -t ALL_DEPLOY_SERVICES < <(cd "$tools" && python3 -c 'from release_probe import BACKEND; print(*BACKEND, sep="\n")')
+(( ${#SERVICES[@]} > 2 && ${#ALL_DEPLOY_SERVICES[@]} >= ${#SERVICES[@]} )) || exit 1
+selected=("${@:3}")
+if [[ "$ACTION" == rollback || ${#selected[@]} == 0 ]]; then
+  selected=(postgres redis kafka "${ALL_DEPLOY_SERVICES[@]}")
+fi
+for name in "${selected[@]}"; do
+  [[ " postgres redis kafka ${ALL_DEPLOY_SERVICES[*]} " == *" $name "* ]] || exit 1
+done
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 valid_id() { [[ "$1" =~ ^[0-9a-f]{40}-[0-9]+-[0-9]+$ ]]; }
 [[ "$VPS_WORKDIR" =~ ^/([A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || fail 'Invalid VPS_WORKDIR.'
@@ -37,9 +47,9 @@ if [[ "$ACTION" == apply ]]; then
   (
     cd "$incoming"
     sha256sum --check --strict SHA256SUMS
-    if [[ -f backend.tar.gz ]]; then docker load --input backend.tar.gz; fi
+    [[ -s images.json ]] || fail 'Missing digest manifest.'
   )
-  if [[ -f "$incoming/images.json" ]]; then
+  (
     configuration=$(cat "$incoming/configuration-revision")
     [[ "$configuration" =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid configuration revision.'
     [[ ! -L "$ROOT/configs" && ! -L "$ROOT/configs/$configuration" ]] || fail 'Invalid configuration directory.'
@@ -49,9 +59,7 @@ if [[ "$ACTION" == apply ]]; then
     else
       mv "$incoming/config-repo" "$ROOT/configs/$configuration"
     fi
-  else
-    for service in "${SERVICES[@]}"; do docker image inspect "clucky-$service:$RELEASE_ID" >/dev/null; done
-  fi
+  )
   mv "$incoming" "$ROOT/releases/$RELEASE_ID"
 else
   [[ "${SCHEMA_COMPATIBLE_ROLLBACK:-}" == yes ]] || fail 'Review schema compatibility, then explicitly set SCHEMA_COMPATIBLE_ROLLBACK=yes. No database downgrade is performed.'
@@ -68,22 +76,49 @@ on_failure() {
 trap on_failure ERR
 
 compose config --quiet
-if [[ "$ACTION" == apply && -f "$ROOT/releases/$RELEASE_ID/images.json" ]]; then
+if [[ "$ACTION" == apply ]]; then
   SECONDS=0
-  compose pull "${ALL_DEPLOY_SERVICES[@]}"
+  pull=()
+  for service in "${selected[@]}"; do
+    if [[ " ${ALL_DEPLOY_SERVICES[*]} " == *" $service "* ]]; then pull+=("$service"); fi
+  done
+  if (( ${#pull[@]} )); then compose pull --policy missing "${pull[@]}"; fi
   printf 'Backend image pull: %ss\n' "$SECONDS"
 fi
 SECONDS=0
-compose run --rm --no-deps --user 0 --entrypoint chown kafka 1000:1000 /tmp/kraft-combined-logs
-# ponytail: in-place deployment; use blue/green plus compatible migrations when zero downtime is required.
-compose up -d --wait --wait-timeout 240 postgres redis kafka
+activate() {
+  local timeout=$1 name
+  shift
+  local targets=()
+  for name in "$@"; do
+    if [[ " ${selected[*]} " == *" $name "* ]]; then targets+=("$name"); fi
+  done
+  if (( ${#targets[@]} )); then
+    local flags=(--no-build --pull never)
+    if [[ "$1" == postgres ]]; then flags=(); fi
+    compose up -d --no-deps "${flags[@]}" --wait --wait-timeout "$timeout" "${targets[@]}"
+  fi
+}
+if [[ " ${selected[*]} " == *" kafka "* ]]; then
+  compose run --rm --no-deps --user 0 --entrypoint chown kafka 1000:1000 /tmp/kraft-combined-logs
+fi
+activate 240 postgres redis kafka
+printf 'Infrastructure readiness: %ss\n' "$SECONDS"
+SECONDS=0
 backup="$ROOT/backups/$RELEASE_ID-$(date -u +%Y%m%dT%H%M%SZ).dump"
 compose exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom' > "$backup.tmp"
 mv "$backup.tmp" "$backup"
-compose up -d --no-deps --no-build --pull never --wait --wait-timeout 240 config-server
-compose up -d --no-deps --no-build --pull never --wait --wait-timeout 240 discovery-server
-compose up -d --no-deps --no-build --pull never --wait --wait-timeout 360 identity-service catalog-store-service cart-order-service payment-service promotion-loyalty-service shipping-service notification-service review-report-service audit-service ai-assistant-service
-compose up -d --no-deps --no-build --pull never --wait --wait-timeout 240 api-gateway
+printf 'PostgreSQL backup: %ss\n' "$SECONDS"
+SECONDS=0
+activate 240 config-server
+activate 240 discovery-server
+business=()
+for service in "${ALL_DEPLOY_SERVICES[@]}"; do
+  case "$service" in config-server|discovery-server|api-gateway) continue ;; esac
+  business+=("$service")
+done
+activate 360 "${business[@]}"
+activate 240 api-gateway
 
 registered=false
 for attempt in $(seq 1 60); do
@@ -99,7 +134,7 @@ for attempt in $(seq 1 60); do
   sleep 5
 done
 [[ "$registered" == true ]] || fail 'Not all business services and Gateway registered UP in Eureka.'
-printf 'Backend backup, activation and readiness: %ss\n' "$SECONDS"
+printf 'Backend activation and Eureka readiness: %ss\n' "$SECONDS"
 if [[ -L "$ROOT/current" ]]; then
   previous=$(readlink "$ROOT/current")
   [[ "$previous" =~ ^releases/[0-9a-f]{40}-[0-9]+-[0-9]+$ ]] || fail 'Invalid current release link.'
@@ -109,6 +144,5 @@ fi
 ln -sfn "releases/$RELEASE_ID" "$ROOT/.current.new"
 mv -Tf "$ROOT/.current.new" "$ROOT/current"
 trap - ERR
-rm -f -- "$ROOT/releases/$RELEASE_ID/backend.tar.gz"
 printf 'Backend release healthy: %s. Sample accounts/passwords were kept unchanged.\n' "$RELEASE_ID"
 compose ps
