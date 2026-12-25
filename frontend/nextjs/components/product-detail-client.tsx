@@ -1,6 +1,7 @@
 "use client";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { useLocaleTools } from "@/lib/i18n/hooks";
+import { pickLocalized } from "@/lib/bilingual";
 
 
 import React, { useState, useMemo, useEffect, useRef } from "react";
@@ -8,7 +9,9 @@ import { FoodImage } from "@/components/order/food-image";
 import Link from "@/components/ui-loader/navigation-link";
 import { useOrder } from "@/components/order/order-provider";
 import { type Product } from "@/lib/products";
+import type { CartItem } from "@/lib/types/order";
 import { catalogSelectionId } from "@/lib/cart";
+import { Modal } from "@/components/ui/modal";
 import { ArrowLeft, Minus, Plus, ShoppingBag, Check } from "lucide-react";
 import { ProductReviewsSection } from "@/components/reviews/product-reviews-section";
 import { ComboCustomizer, comboChoiceKey, configuredComboOption, type ComboComponent } from "@/components/combos/combo-customizer";
@@ -22,9 +25,14 @@ interface ProductDetailClientProps {
 
 export function ProductDetailClient({ product, storeId, itemType, comboComponents = [] }: ProductDetailClientProps) {
   const t = useTranslations();
+  const locale = useLocale();
+  const resolvedProductName = pickLocalized(product.nameI18n, product.name, locale);
+  const resolvedProductDescription = pickLocalized(product.descriptionI18n, product.description, locale);
+  const resolvedCategoryName = pickLocalized(product.categoryNameI18n, product.categoryName || product.category || "", locale);
 
   const { money: formatPrice } = useLocaleTools();
-  const { addItem, ready, cartPending } = useOrder();
+  const { items, addItem, clearCart, ready, cartPending } = useOrder();
+  const [pendingSwitchItem, setPendingSwitchItem] = useState<CartItem | null>(null);
 
   // Selected single options (one choice per group)
   const [selectedOptions, setSelectedOptions] = useState<
@@ -107,26 +115,40 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
   const comboOptionSnapshots = comboComponents.flatMap(component => {
     const itemId = component.item.id;
     if (itemId == null) return [];
+    const compName = pickLocalized(component.item.productNameI18n, component.item.productName, locale);
     return (component.product?.options ?? []).flatMap(group => {
       const fixed = configuredComboOption(component, group);
       const chosen = fixed ?? group.choices.find(choice => choice.id === comboOptions[comboChoiceKey(itemId, group.id)]);
-      return chosen ? [{
+      if (!chosen) return [];
+      const groupLabel = pickLocalized(group.nameI18n, group.name, locale);
+      const choiceLabel = pickLocalized(chosen.nameI18n, chosen.name, locale);
+      return [{
         id: catalogSelectionId(chosen.id, "opt"),
-        groupName: `${component.item.productName} · ${group.name}`,
-        name: chosen.name,
+        groupName: `${compName} · ${groupLabel}`,
+        groupNameI18n: {
+          vi: `${component.item.productNameI18n?.vi || component.item.productName} · ${group.nameI18n?.vi || group.name}`,
+          en: `${component.item.productNameI18n?.en || component.item.productName} · ${group.nameI18n?.en || group.name}`,
+        },
+        name: choiceLabel,
+        nameI18n: chosen.nameI18n ?? undefined,
         extraPrice: fixed ? 0 : chosen.priceAdjustment * component.item.quantity,
-      }] : [];
+      }];
     });
   });
 
   const comboToppingSnapshots = comboComponents.flatMap(component => {
     const itemId = component.item.id;
     if (itemId == null) return [];
+    const compName = pickLocalized(component.item.productNameI18n, component.item.productName, locale);
     return (component.product?.toppings ?? [])
       .filter(top => (comboToppings[itemId] ?? []).includes(top.id))
       .map(top => ({
         id: catalogSelectionId(top.id, "top"),
-        name: `${component.item.productName} · ${top.name}`,
+        name: `${compName} · ${pickLocalized(top.nameI18n, top.name, locale)}`,
+        nameI18n: {
+          vi: `${component.item.productNameI18n?.vi || component.item.productName} · ${top.nameI18n?.vi || top.name}`,
+          en: `${component.item.productNameI18n?.en || component.item.productName} · ${top.nameI18n?.en || top.name}`,
+        },
         extraPrice: top.price * component.item.quantity,
       }));
   });
@@ -175,23 +197,41 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
     };
   }, [product, selectedOptions, selectedToppings, quantity, itemType, comboOptionSnapshots, comboToppingSnapshots]);
 
+  const performAddItem = async (cartItem: CartItem) => {
+    const added = await addItem(cartItem);
+    if (!added) return false;
+    setIsAddedSuccess(true);
+    if (addTimer.current) clearTimeout(addTimer.current);
+    addTimer.current = setTimeout(() => {
+      setIsAddedSuccess(false);
+    }, 600);
+    return true;
+  };
+
   const handleAddToCart = async () => {
     if (!ready || cartPending || isSoldOut || isAddedSuccess) return;
-    const added = await addItem({
+    const normalizedStoreId =
+      storeId != null && Number.isSafeInteger(storeId) && storeId > 0
+        ? storeId
+        : undefined;
+    const newItem: CartItem = {
       id: crypto.randomUUID(),
       productId: itemType === "PRODUCT" ? Number(product.id) : undefined,
       comboId: itemType === "COMBO" ? Number(product.id) : undefined,
+      storeId: normalizedStoreId,
       itemType,
       optionIds: itemType === "COMBO" ? [] : Object.values(selectedOptions).map(value => catalogSelectionId(value, "opt")),
       toppingIds: itemType === "COMBO" ? [] : selectedToppings.map(value => catalogSelectionId(value, "top")),
       ...(itemType === "COMBO" ? { comboSelections } : {}),
       slug: product.slug,
-      name: product.name,
-      category: product.categoryName || product.category || '',
+      name: resolvedProductName,
+      nameI18n: product.nameI18n ?? undefined,
+      category: resolvedCategoryName,
+      categoryI18n: product.categoryNameI18n ?? undefined,
       basePrice: product.basePrice || product.price,
       unitPrice,
       quantity,
-      image: product.imageUrl || product.image,
+      image: product.imageUrl || product.image || "/images/food-placeholder.svg",
       note: specialNote.trim(),
       options: itemType === "COMBO" ? comboOptionSnapshots : product.options?.flatMap((group) => {
         const choice = group.choices.find(
@@ -201,8 +241,10 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
           ? [
               {
                 id: catalogSelectionId(choice.id, "opt"),
-                groupName: group.name,
-                name: choice.name,
+                groupName: pickLocalized(group.nameI18n, group.name, locale),
+                groupNameI18n: group.nameI18n ?? undefined,
+                name: pickLocalized(choice.nameI18n, choice.name, locale),
+                nameI18n: choice.nameI18n ?? undefined,
                 extraPrice: choice.priceAdjustment,
               },
             ]
@@ -210,14 +252,25 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
       }),
       toppings: itemType === "COMBO" ? comboToppingSnapshots : product.toppings
         ?.filter((top) => selectedToppings.includes(top.id))
-        .map((top) => ({ id: catalogSelectionId(top.id, "top"), name: top.name, extraPrice: top.price })),
-    });
-    if (!added) return;
-    setIsAddedSuccess(true);
-    if (addTimer.current) clearTimeout(addTimer.current);
-    addTimer.current = setTimeout(() => {
-      setIsAddedSuccess(false);
-    }, 600);
+        .map((top) => ({
+          id: catalogSelectionId(top.id, "top"),
+          name: pickLocalized(top.nameI18n, top.name, locale),
+          nameI18n: top.nameI18n ?? undefined,
+          extraPrice: top.price,
+        })),
+    };
+    const hasDifferentStore =
+      normalizedStoreId !== undefined &&
+      items.some(
+        (existing) =>
+          existing.storeId != null &&
+          Number(existing.storeId) !== normalizedStoreId,
+      );
+    if (hasDifferentStore) {
+      setPendingSwitchItem(newItem);
+      return;
+    }
+    await performAddItem(newItem);
   };
 
   const isSoldOut = product.isActive === false || product.isSoldOut === true || product.isAvailable === false;
@@ -269,7 +322,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
           >
             <FoodImage
               src={product.imageUrl || product.image}
-              alt={product.alt || product.name}
+              alt={product.alt || resolvedProductName}
               style={{
                 width: "100%",
                 aspectRatio: 1,
@@ -384,7 +437,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
               letterSpacing: "-0.02em",
             }}
           >
-            {product.name}
+            {resolvedProductName}
           </h1>
 
           {/* Description */}
@@ -397,7 +450,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
               margin: "0 0 28px",
             }}
           >
-            {product.description}
+            {resolvedProductDescription}
           </p>
 
           {itemType === "COMBO" && (product.comboItems?.length ?? 0) > 0 && (
@@ -411,7 +464,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
             />
           )}
 
-          {/* Single Options (Chọn 1) */}
+          {/* Single Options */}
           {itemType === "PRODUCT" && product.options?.map((group) => (
             <div key={group.id} style={{ marginBottom: 24 }}>
               <div
@@ -430,7 +483,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
                     color: "#16100D",
                   }}
                 >
-                  {group.name}
+                  {pickLocalized(group.nameI18n, group.name, locale)}
                 </span>
                 <span
                   style={{ fontSize: 12, color: "#8F1216", fontWeight: 700 }}
@@ -464,7 +517,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
                       {isSelected && (
                         <Check size={16} className="text-[#8F1216]" />
                       )}
-                      <span>{choice.name}</span>
+                      <span>{pickLocalized(choice.nameI18n, choice.name, locale)}</span>
                       {choice.priceAdjustment > 0 && (
                         <span style={{ color: "#8F1216", fontSize: 13 }}>
                           +{formatPrice(choice.priceAdjustment)}
@@ -477,7 +530,7 @@ export function ProductDetailClient({ product, storeId, itemType, comboComponent
             </div>
           ))}
 
-          {/* Multi Toppings (Chọn nhiều) */}
+          {/* Multi Toppings */}
           {itemType === "PRODUCT" && product.toppings && product.toppings.length > 0 && (
             <div style={{ marginBottom: 28 }}>
               <div

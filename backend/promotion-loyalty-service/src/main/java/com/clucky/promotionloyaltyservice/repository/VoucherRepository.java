@@ -12,6 +12,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -43,11 +44,12 @@ public interface VoucherRepository extends JpaRepository<Voucher, Long>, JpaSpec
      * Find available vouchers for a given store (or all stores if storeId is null).
      */
     @Query("""
-        SELECT v FROM Voucher v
+        SELECT DISTINCT v FROM Voucher v
+        LEFT JOIN FETCH v.storeIds
         WHERE v.status = 'ACTIVE'
           AND v.startAt <= :now
           AND v.endAt >= :now
-          AND (v.campaignKind = 'PERSONAL' OR v.totalLimit IS NULL OR v.totalLimit <= 0 OR v.usedCount + v.reservedCount < v.totalLimit)
+          AND (v.campaignKind = 'PERSONAL' OR v.totalLimit IS NULL OR v.totalLimit <= 0 OR v.usedCount + v.reservedCount + v.printedUnredeemed < v.totalLimit)
           AND (
                v.campaignKind = 'PERSONAL'
             OR (:storeId IS NOT NULL AND (v.scope = 'ALL' OR (v.scope = 'STORE' AND v.storeId = :storeId)))
@@ -61,14 +63,15 @@ public interface VoucherRepository extends JpaRepository<Voucher, Long>, JpaSpec
      * Flexible filter for admin and manager views.
      */
     @Query("""
-        SELECT v FROM Voucher v
+        SELECT DISTINCT v FROM Voucher v
+        LEFT JOIN FETCH v.storeIds
         WHERE (:scope IS NULL OR v.scope = :scope)
           AND (:storeId IS NULL OR v.storeId = :storeId)
           AND (:status IS NULL OR v.status = :status)
           AND (
                :keyword IS NULL
             OR LOWER(v.code) LIKE LOWER(CONCAT('%', CAST(:keyword AS string), '%'))
-            OR LOWER(v.title) LIKE LOWER(CONCAT('%', CAST(:keyword AS string), '%'))
+            OR LOWER(CAST(v.title AS string)) LIKE LOWER(CONCAT('%', CAST(:keyword AS string), '%'))
           )
         ORDER BY v.id DESC
     """)
@@ -78,4 +81,7 @@ public interface VoucherRepository extends JpaRepository<Voucher, Long>, JpaSpec
         @Param("status") VoucherStatus status,
         @Param("keyword") String keyword
     );
+
+    @Query("SELECT DISTINCT v FROM Voucher v LEFT JOIN FETCH v.storeIds WHERE v.id IN :ids")
+    List<Voucher> findAllByIdInWithStoreIds(@Param("ids") Collection<Long> ids);
 }

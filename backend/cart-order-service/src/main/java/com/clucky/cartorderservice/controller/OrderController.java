@@ -98,6 +98,15 @@ public class OrderController {
         return ResponseEntity.ok(response);
     }
 
+    @GetMapping("/dashboard-summary")
+    public ResponseEntity<OrderDashboardSummaryResponse> getDashboardSummary(
+            @RequestParam(value = "storeId", required = false) Long storeId
+    ) {
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(orderService.getDashboardSummary(storeId, refundRequestService::countOpenRefundRequests));
+    }
+
     @GetMapping("/{id}")
     public ResponseEntity<OrderResponse> getOrderById(@PathVariable("id") @Positive Long id) {
         return ResponseEntity.ok(orderService.getOrderDetails(id));
@@ -148,7 +157,7 @@ public class OrderController {
             @Valid @RequestBody CreateRefundRequest request) {
         CreateRefundRequest effective = new CreateRefundRequest(
                 id, request.reason(), request.bankBin(), request.bankName(),
-                request.bankAccountNo(), request.bankAccountName()
+                request.bankAccountNo(), request.bankAccountName(), request.expectedBankDetailsVersion()
         );
         var result = refundRequestService.createRefundRequest(effective);
         return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK)

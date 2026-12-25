@@ -15,7 +15,15 @@ eureka:
     enable-self-preservation: true
     eviction-interval-timer-in-ms: 10000
 management:
+  info:
+    env:
+      enabled: false
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info
+clucky:
+  security:
+    eureka:
+      username: ${EUREKA_USERNAME:}
+      password: ${EUREKA_PASSWORD:}

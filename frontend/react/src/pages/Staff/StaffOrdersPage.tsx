@@ -53,6 +53,7 @@ import { CounterPaymentModal } from "./components/CounterPaymentModal";
 import { ReceiptBillModal } from "./components/ReceiptBillModal";
 import styles from "./staff-orders.module.css";
 import { loadOrderItemImages, orderItemImage, type OrderItemImages } from "../../lib/order-item-images";
+import { pickLocalized } from "../../lib/bilingual";
 import { useOrderAlerts } from "../../hooks/useOrderAlerts";
 import { OrderSoundButton } from "../../components/ui/OrderSoundButton";
 
@@ -85,9 +86,13 @@ export function fromBackendOrderToStaffOrder(
 ): StaffOrder {
   const qNum = bo.queueNumber && bo.queueNumber > 0 ? bo.queueNumber : (fallbackDailyQueue ?? 1);
   const createdDate = bo.createdAt ? new Date(bo.createdAt) : new Date();
-  const timeStr = `${String(createdDate.getHours()).padStart(2, "0")}:${String(
-    createdDate.getMinutes(),
-  ).padStart(2, "0")}`;
+  const timeStr = createdDate.toLocaleTimeString("vi-VN", {
+    timeZone: "Asia/Ho_Chi_Minh",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const lang = getBrowserLocale();
 
   const staffItems: StaffOrderItem[] = (bo.items || []).map((item, idx) => {
     let optionsStr: string | undefined = undefined;
@@ -96,7 +101,11 @@ export function fromBackendOrderToStaffOrder(
         optionsStr = item.optionsSnapshot;
       } else if (Array.isArray(item.optionsSnapshot)) {
         optionsStr = (item.optionsSnapshot as any[])
-          .map((opt: any) => opt.name || opt.groupName)
+          .map((opt: any) =>
+            pickLocalized(opt.nameI18n, opt.name, lang) ||
+            pickLocalized(opt.groupNameI18n, opt.groupName, lang)
+          )
+          .filter(Boolean)
           .join(", ");
       } else {
         optionsStr = JSON.stringify(item.optionsSnapshot);
@@ -104,7 +113,7 @@ export function fromBackendOrderToStaffOrder(
     }
     return {
       id: `item-${bo.id}-${item.id || idx}`,
-      itemName: item.itemName,
+      itemName: pickLocalized(item.itemNameI18n, item.itemName, lang),
       quantity: item.quantity,
       unitPrice: item.unitPrice,
       lineTotal: item.lineTotal,
@@ -114,13 +123,14 @@ export function fromBackendOrderToStaffOrder(
     };
   });
 
-  const tr = getTranslator(getBrowserLocale());
+  const tr = getTranslator(lang);
   const orderSrc: OrderSource =
     bo.orderSource === "COUNTER" || !bo.customerId ? "COUNTER" : "WEB";
   const diningOpt: DiningOption | undefined =
     bo.diningOption === "TAKE_AWAY" || bo.diningOption === "DINE_IN"
       ? bo.diningOption
       : undefined;
+  const matchedStore = storesList.find((s) => Number(s.id) === Number(bo.storeId));
 
   return {
     id: String(bo.id),
@@ -130,12 +140,14 @@ export function fromBackendOrderToStaffOrder(
     diningOption: diningOpt,
     customerName:
       bo.receiverName ||
-      (bo.customerId ? "Khách hàng #" + bo.customerId : "Khách quầy #" + qNum),
+      (bo.customerId
+        ? tr("business:stafforderspage.registeredCustomerFallback", { id: bo.customerId })
+        : tr("business:stafforderspage.counterCustomerFallback", { queue: qNum })),
     customerPhone: bo.receiverPhone || "",
     storeId: String(bo.storeId),
     storeName:
+      pickLocalized(matchedStore?.nameI18n, matchedStore?.name, lang) ||
       bo.storeName ||
-      storesList.find((s) => Number(s.id) === Number(bo.storeId))?.name ||
       tr("business:stafforderspage.branchFallback", { id: bo.storeId }),
     orderType: bo.type === "DELIVERY" ? "DELIVERY" : "PICKUP",
     deliveryAddress: bo.deliveryAddress,
@@ -193,7 +205,7 @@ export function StaffOrdersPage() {
   const [trackingById, setTrackingById] = useState<Record<string, ShipmentSimulationTracking>>({});
   const completedTrackingReadRef = useRef(new Map<string, number>());
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [fetchError, setFetchError] = useState<boolean>(false);
+  const [fetchError, setFetchError] = useState<string>("");
   const [selectedDate, setSelectedDate] = useState(businessDate);
   const imageMapRef = useRef<OrderItemImages | null>(null);
   const todayRef = useRef(businessDate());
@@ -216,9 +228,15 @@ export function StaffOrdersPage() {
   // Hàm load danh sách đơn từ backend API
   const fetchOrders = useCallback(async (isSilent = false) => {
     const revision = ++fetchRevisionRef.current;
+    const storeIdNum = Number(user?.storeId || currentStore?.id || 0);
+    if (!storeIdNum || storeIdNum <= 0) {
+      setOrders([]);
+      setFetchError(t("business:posUi.noBranch"));
+      if (!isSilent) setIsLoading(false);
+      return;
+    }
     if (!isSilent) setIsLoading(true);
     try {
-      const storeIdNum = user?.storeId ? Number(user.storeId) : currentStore?.id || 1;
       const [backendList, images] = await Promise.all([
         loadStoreDayOrders(storeIdNum, selectedDate),
         imageMapRef.current ? Promise.resolve(imageMapRef.current) : loadOrderItemImages(),
@@ -227,35 +245,36 @@ export function StaffOrdersPage() {
       imageMapRef.current = images;
       const converted = mapDailyStaffOrders(backendList || [], images, storesRef.current);
       setOrders(converted);
-      setFetchError(false);
+      setFetchError("");
       observe(converted, `${storeIdNum}:${selectedDate}`, selectedDate === businessDate());
       isFirstLoadDoneRef.current = true;
     } catch (err) {
       if (revision !== fetchRevisionRef.current) return;
-      console.warn("Lỗi tải danh sách đơn hàng từ backend cart-order-service:", err);
-      setFetchError(true);
+      console.warn("Failed to load orders from cart-order-service:", err);
+      setFetchError(getErrorMessage(err));
     } finally {
       if (!isSilent && revision === fetchRevisionRef.current) setIsLoading(false);
     }
-  }, [user?.storeId, currentStore?.id, selectedDate, observe]);
+  }, [user?.storeId, currentStore?.id, selectedDate, observe, t]);
 
-  // Đồng bộ lại tên chi nhánh thật khi danh sách stores tải xong
+  // Sync localized branch name when stores list or UI language updates
+  const lang = i18n.resolvedLanguage || i18n.language || "vi";
   useEffect(() => {
     if (!stores.length) return;
     setOrders((prev) =>
       prev.map((o) => {
         const matched = stores.find((s) => Number(s.id) === Number(o.storeId));
-        return matched && matched.name && matched.name !== o.storeName
-          ? { ...o, storeName: matched.name }
+        const localizedName = matched ? pickLocalized(matched.nameI18n, matched.name, lang) : "";
+        return localizedName && localizedName !== o.storeName
+          ? { ...o, storeName: localizedName }
           : o;
       }),
     );
-  }, [stores]);
+  }, [stores, lang]);
 
-  // Load ban đầu khi mount
   useEffect(() => {
     fetchOrders(false);
-  }, [fetchOrders]);
+  }, [fetchOrders, lang]);
 
   // Shipping Service owns the attempt state. Keep failed shipments visible even
   // while the corresponding Order remains SHIPPING pending manager resolution.
@@ -405,14 +424,15 @@ export function StaffOrdersPage() {
       polling = true;
       const revision = fetchRevisionRef.current;
       try {
-        const storeIdNum = user?.storeId ? Number(user.storeId) : currentStore?.id || 1;
+        const storeIdNum = Number(user?.storeId || currentStore?.id || 0);
+        if (!storeIdNum || storeIdNum <= 0) return;
         const backendList = await loadStoreDayOrders(storeIdNum, selectedDate);
         if (active && revision === fetchRevisionRef.current && backendList) {
           const converted = mapDailyStaffOrders(backendList, imageMapRef.current ?? new Map(), storesRef.current);
 
           observe(converted, `${storeIdNum}:${selectedDate}`, selectedDate === businessDate());
           setOrders(converted);
-          setFetchError(false);
+          setFetchError("");
         }
       } catch {
         // Bỏ qua lỗi kết nối tạm thời khi polling chạy ngầm
@@ -487,10 +507,20 @@ export function StaffOrdersPage() {
 
   const handleExportDailyExcel = async () => {
     if (isExportingExcel) return;
+    const storeIdNum = Number(user?.storeId || currentStore?.id || 0);
+    if (!storeIdNum || storeIdNum <= 0) {
+      message.error(t("business:posUi.noBranch"));
+      return;
+    }
     setIsExportingExcel(true);
     try {
-      const storeIdNum = user?.storeId ? Number(user.storeId) : currentStore?.id || 1;
-      const receipts = await paymentsApi.listReceipts(storeIdNum).catch(() => [] as BackendCounterReceipt[]);
+      let receipts: BackendCounterReceipt[];
+      try {
+        receipts = await paymentsApi.listReceipts(storeIdNum);
+      } catch (receiptErr) {
+        message.error(t("admin:ui.receiptsLoadErrorExport", { detail: getErrorMessage(receiptErr) }));
+        return;
+      }
       const receiptsByCode: Record<string, BackendCounterReceipt> = {};
       if (Array.isArray(receipts)) {
         for (const r of receipts) {
@@ -500,7 +530,7 @@ export function StaffOrdersPage() {
         }
       }
       const branchLabel =
-        currentStore?.name ||
+        pickLocalized(currentStore?.nameI18n, currentStore?.name, lang) ||
         user?.storeName ||
         t("business:stafforderspage.branchFallback", { id: storeIdNum });
       const staffLabel = user?.fullName || t("business:stafforderspage.shiftStaffDefault");
@@ -668,11 +698,17 @@ export function StaffOrdersPage() {
     const totalDue = order.total;
 
 
+    const resolvedStoreId = Number(order.storeId || user?.storeId || 0);
+    if (!resolvedStoreId || resolvedStoreId <= 0) {
+      message.error(t("business:posUi.noBranch"));
+      return false;
+    }
+
     const collectionPayload: CounterCollectionPayload = {
       orderId: numericId,
       orderCode: order.orderCode,
       queueNumber: order.queueNumber,
-      storeId: Number(order.storeId || user?.storeId || 1),
+      storeId: resolvedStoreId,
       totalDue,
       method: 'CASH',
       cashAmount: totalDue,
@@ -900,12 +936,16 @@ export function StaffOrdersPage() {
     return {
       id: found.id,
       orderCode: found.orderCode,
-      customerName: found.customerName || ("Khách hàng #" + found.queueNumber),
+      customerName:
+        found.customerName ||
+        t("business:stafforderspage.counterCustomerFallback", { queue: found.queueNumber }),
       customerPhone: found.customerPhone || "",
       storeId: found.storeId,
       storeName:
-        stores.find((s) => Number(s.id) === Number(found.storeId))?.name ||
-        found.storeName,
+        (() => {
+          const matched = stores.find((s) => Number(s.id) === Number(found.storeId));
+          return matched ? pickLocalized(matched.nameI18n, matched.name, lang) : found.storeName;
+        })(),
       orderType: found.orderType,
       diningOption: found.diningOption,
       orderSource: found.orderSource,
@@ -935,7 +975,7 @@ export function StaffOrdersPage() {
       createdAt: found.createdAt,
       updatedAt: found.updatedAt,
     };
-  }, [selectedOrderId, orders, linkedOrder, stores]);
+  }, [selectedOrderId, orders, linkedOrder, stores, lang]);
 
   return (
     <div className={styles.staffContainer}>
@@ -958,12 +998,16 @@ export function StaffOrdersPage() {
             className={`${styles.branchChip} ${
               !storeOpenState.isOpen ? styles.branchChipClosed : ""
             }`}
-            title="Chi nhánh tác nghiệp hiện tại"
+            title={t("business:stafforderspage.currentStoreChipTitle")}
           >
             <Store size={20} />
             <div className={styles.branchInfo}>
               <span className={styles.branchName}>
-                {currentStore?.name || user?.storeName || t("business:stafforderspage.branchFallback", { id: user?.storeId || 1 })}
+                {pickLocalized(currentStore?.nameI18n, currentStore?.name, lang) ||
+                  user?.storeName ||
+                  (user?.storeId || currentStore?.id
+                    ? t("business:stafforderspage.branchFallback", { id: user?.storeId || currentStore?.id })
+                    : t("business:posUi.noBranch"))}
               </span>
               <span
                 className={`${styles.branchStatus} ${
@@ -1183,7 +1227,7 @@ export function StaffOrdersPage() {
             }}
           >
             <AlertCircle size={20} />
-            <span>{t("admin:system.notConnected")}</span>
+            <span>{fetchError}</span>
           </div>
           <button
             type="button"
@@ -1317,7 +1361,7 @@ export function StaffOrdersPage() {
                   order, imageMapRef.current ?? new Map(), storesRef.current,
                 ));
               }
-            }).catch(() => {});
+            }).catch((err) => { message.error(getErrorMessage(err)); });
           }
         }}
         onCollectCounter={(ord) => {

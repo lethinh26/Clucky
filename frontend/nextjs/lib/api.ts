@@ -8,7 +8,8 @@ import { sessionRequest, signIn, endSession, loadSession, refreshSession, getSes
 import type { Order } from "./types/order";
 
 export { getErrorMessage } from "./i18n/core";
-import { getBrowserLocale } from "./i18n/core";
+import { getBrowserLocale, normalizeLocale } from "./i18n/core";
+import type { LocalizedText } from "./bilingual";
 
 export interface ApiError {
   status: number;
@@ -27,17 +28,24 @@ export function getGuestSessionId(): string {
   return sessionId;
 }
 
-export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers);
-  headers.set("Accept-Language", getBrowserLocale());
-  if (typeof window !== "undefined" && (path.startsWith("/api/cart") || path.startsWith("/api/orders"))) {
+export async function request<T>(
+  path: string,
+  options: RequestInit & { lang?: string } = {}
+): Promise<T> {
+  const { lang, ...fetchOptions } = options;
+  const resolvedLang = lang ? normalizeLocale(lang) : getBrowserLocale();
+  const headers = new Headers(fetchOptions.headers);
+  if (!headers.has("Accept-Language")) {
+    headers.set("Accept-Language", resolvedLang);
+  }
+  if (typeof window !== "undefined" && (path.startsWith("/api/cart") || path.startsWith("/api/orders") || path.startsWith("/api/assistant"))) {
     const guestSession = getSessionState().user ? localStorage.getItem("clucky_guest_session_id") : getGuestSessionId();
     if (guestSession) {
       if (!headers.has("X-Guest-Session-Id")) headers.set("X-Guest-Session-Id", guestSession);
       if (!headers.has("X-Session-Id")) headers.set("X-Session-Id", guestSession);
     }
   }
-  return sessionRequest<T>(path, { ...options, headers });
+  return sessionRequest<T>(path, { ...fetchOptions, headers });
 }
 
 /* ---------- Auth ---------- */
@@ -225,6 +233,7 @@ export interface BackendCartItem {
   comboId?: number;
   storeId?: number;
   itemName: string;
+  itemNameI18n?: LocalizedText | null;
   unitPrice: number;
   quantity: number;
   optionIds?: number[];
@@ -245,7 +254,9 @@ export interface BackendCartDto {
 export interface CartItemPayload {
   productId?: number;
   comboId?: number;
+  storeId?: number | null;
   itemName: string;
+  itemNameI18n?: LocalizedText | null;
   unitPrice?: number;
   quantity: number;
   optionIds?: number[];
@@ -279,7 +290,7 @@ export const cartApi = {
   mergeCart: (guestSessionId: string) =>
     request<BackendCartDto>("/api/cart/merge", {
       method: "POST",
-      body: JSON.stringify({ guestSessionId }),
+      body: JSON.stringify({ sessionId: guestSessionId, guestSessionId }),
     }),
 };
 
@@ -349,6 +360,7 @@ export interface BackendOrderItem {
   productId?: number;
   comboId?: number;
   itemName: string;
+  itemNameI18n?: LocalizedText | null;
   unitPrice: number;
   quantity: number;
   optionsSnapshot?: unknown;
@@ -523,20 +535,25 @@ export interface StoreItem {
   longitude?: number | null;
   id: number;
   name: string;
+  nameI18n?: LocalizedText | null;
   address: string;
   district?: string | null;
+  districtI18n?: LocalizedText | null;
   city?: string | null;
+  cityI18n?: LocalizedText | null;
   phone: string;
   openTime: string;
   closeTime: string;
   status: StoreStatus;
   deliveryArea: string;
+  deliveryAreaI18n?: LocalizedText | null;
   managerName?: string;
 }
 
 export interface CategoryItem {
   id: number;
   name: string;
+  nameI18n?: LocalizedText | null;
   imageUrl?: string;
   sortOrder: number;
   isActive: boolean;
@@ -546,10 +563,13 @@ export interface ProductItem {
   id: number;
   slug: string;
   name: string;
+  nameI18n?: LocalizedText | null;
   categoryId?: number;
   categoryName?: string;
+  categoryNameI18n?: LocalizedText | null;
   category?: string;
   description: string;
+  descriptionI18n?: LocalizedText | null;
   basePrice: number;
   price: number;
   imageUrl?: string | null;
@@ -566,18 +586,21 @@ export interface ProductItem {
   options?: {
     id: string;
     name: string;
+    nameI18n?: LocalizedText | null;
     required: boolean;
-    choices: { id: string; name: string; priceAdjustment: number }[];
+    choices: { id: string; name: string; nameI18n?: LocalizedText | null; priceAdjustment: number }[];
   }[];
-  toppings?: { id: string; name: string; price: number }[];
+  toppings?: { id: string; name: string; nameI18n?: LocalizedText | null; price: number }[];
   comboItems?: ComboItem['items'];
 }
 
 export interface ComboItem {
   id: number;
   name: string;
+  nameI18n?: LocalizedText | null;
   slug: string;
   description: string;
+  descriptionI18n?: LocalizedText | null;
   comboPrice: number;
   imageUrl?: string | null;
   startAt?: string;
@@ -585,7 +608,14 @@ export interface ComboItem {
   isActive: boolean;
   isAvailable?: boolean | null;
   isSoldOut?: boolean | null;
-  items: { id?: number; productId: number; productName: string; quantity: number; optionId?: number | null }[];
+  items: {
+    id?: number;
+    productId: number;
+    productName: string;
+    productNameI18n?: LocalizedText | null;
+    quantity: number;
+    optionId?: number | null;
+  }[];
 }
 
 function comboAsProduct(combo: ComboItem): ProductItem {
@@ -593,9 +623,12 @@ function comboAsProduct(combo: ComboItem): ProductItem {
     id: combo.id,
     slug: `combo-${combo.id}`,
     name: combo.name,
+    nameI18n: combo.nameI18n,
     categoryName: 'Combo',
+    categoryNameI18n: { vi: 'Combo', en: 'Combos' },
     category: 'Combo',
     description: combo.description,
+    descriptionI18n: combo.descriptionI18n,
     basePrice: combo.comboPrice,
     price: combo.comboPrice,
     imageUrl: combo.imageUrl,
@@ -611,13 +644,13 @@ function comboAsProduct(combo: ComboItem): ProductItem {
 }
 
 export const catalogApi = {
-  getStores: (activeOnly = false) =>
-    request<StoreItem[]>(`/api/stores?activeOnly=${activeOnly}`),
-  getStoreById: (id: number) =>
-    request<StoreItem>(`/api/stores/${id}`),
-  getCategories: (activeOnly = true) =>
-    request<CategoryItem[]>(`/api/catalog/categories?activeOnly=${activeOnly}`),
-  getProducts: async (params?: { storeId?: number; categoryId?: number; keyword?: string; spicyLevel?: number; activeOnly?: boolean; page?: number; size?: number }): Promise<ProductItem[]> => {
+  getStores: (activeOnly = false, lang?: string) =>
+    request<StoreItem[]>(`/api/stores?activeOnly=${activeOnly}${lang ? `&lang=${encodeURIComponent(lang)}` : ''}`, { lang }),
+  getStoreById: (id: number, lang?: string) =>
+    request<StoreItem>(`/api/stores/${id}${lang ? `?lang=${encodeURIComponent(lang)}` : ''}`, { lang }),
+  getCategories: (activeOnly = true, lang?: string) =>
+    request<CategoryItem[]>(`/api/catalog/categories?activeOnly=${activeOnly}${lang ? `&lang=${encodeURIComponent(lang)}` : ''}`, { lang }),
+  getProducts: async (params?: { storeId?: number; categoryId?: number; keyword?: string; spicyLevel?: number; activeOnly?: boolean; page?: number; size?: number; lang?: string }): Promise<ProductItem[]> => {
     const query = new URLSearchParams();
     if (params?.storeId) query.set('storeId', String(params.storeId));
     if (params?.categoryId) query.set('categoryId', String(params.categoryId));
@@ -626,46 +659,65 @@ export const catalogApi = {
     if (params?.activeOnly !== undefined) query.set('activeOnly', String(params.activeOnly));
     if (params?.page !== undefined) query.set('page', String(params.page));
     if (params?.size !== undefined) query.set('size', String(params.size));
+    if (params?.lang) query.set('lang', params.lang);
     const qs = query.toString();
 
-    const response = await request<ProductItem[] | { content: ProductItem[] }>(`/api/catalog/products${qs ? `?${qs}` : ''}`);
+    const response = await request<ProductItem[] | { content: ProductItem[] }>(`/api/catalog/products${qs ? `?${qs}` : ''}`, { lang: params?.lang });
     const products = Array.isArray(response) ? response : response.content;
     if (params?.categoryId !== undefined || params?.page !== undefined || params?.size !== undefined) return products;
 
     const comboQuery = new URLSearchParams();
     if (params?.storeId) comboQuery.set('storeId', String(params.storeId));
     comboQuery.set('activeOnly', String(params?.activeOnly ?? true));
-    const combos = await request<ComboItem[]>(`/api/catalog/combos?${comboQuery.toString()}`);
+    if (params?.lang) comboQuery.set('lang', params.lang);
+    const combos = await request<ComboItem[]>(`/api/catalog/combos?${comboQuery.toString()}`, { lang: params?.lang });
     const mappedCombos = combos.map(comboAsProduct);
     const keyword = params?.keyword?.toLocaleLowerCase();
     const filteredCombos = keyword
       ? mappedCombos.filter((combo) =>
-          `${combo.name} ${combo.description}`.toLocaleLowerCase().includes(keyword)
+          [combo.name, combo.nameI18n?.vi, combo.nameI18n?.en, combo.description, combo.descriptionI18n?.vi, combo.descriptionI18n?.en]
+            .some((part) => part?.toLocaleLowerCase().includes(keyword))
         )
       : mappedCombos;
 
     return [...products, ...filteredCombos];
   },
-  getProductById: async (id: number, storeId?: number): Promise<ProductItem> => {
-    return request<ProductItem>(`/api/catalog/products/${id}${storeId ? `?storeId=${storeId}` : ''}`);
+  getProductById: async (id: number, storeId?: number, lang?: string): Promise<ProductItem> => {
+    const query = new URLSearchParams();
+    if (storeId) query.set('storeId', String(storeId));
+    if (lang) query.set('lang', lang);
+    const qs = query.toString();
+    return request<ProductItem>(`/api/catalog/products/${id}${qs ? `?${qs}` : ''}`, { lang });
   },
-  getComboProductById: async (id: number, storeId?: number): Promise<ProductItem> =>
-    comboAsProduct(await request<ComboItem>(`/api/catalog/combos/${id}${storeId ? `?storeId=${storeId}` : ''}`)),
-  getCombos: (storeId?: number, activeOnly = true) =>
-    request<ComboItem[]>(`/api/catalog/combos?activeOnly=${activeOnly}${storeId ? `&storeId=${storeId}` : ''}`),
-  getComboById: (id: number, storeId?: number) =>
-    request<ComboItem>(`/api/catalog/combos/${id}${storeId ? `?storeId=${storeId}` : ''}`),
+  getComboProductById: async (id: number, storeId?: number, lang?: string): Promise<ProductItem> =>
+    comboAsProduct(await catalogApi.getComboById(id, storeId, lang)),
+  getCombos: (storeId?: number, activeOnly = true, lang?: string) => {
+    const query = new URLSearchParams({ activeOnly: String(activeOnly) });
+    if (storeId) query.set('storeId', String(storeId));
+    if (lang) query.set('lang', lang);
+    return request<ComboItem[]>(`/api/catalog/combos?${query.toString()}`, { lang });
+  },
+  getComboById: (id: number, storeId?: number, lang?: string) => {
+    const query = new URLSearchParams();
+    if (storeId) query.set('storeId', String(storeId));
+    if (lang) query.set('lang', lang);
+    const qs = query.toString();
+    return request<ComboItem>(`/api/catalog/combos/${id}${qs ? `?${qs}` : ''}`, { lang });
+  },
 }
 
 /* ---------- Promotions & Loyalty ---------- */
 export const promotionApi = {
-  getActiveBanners: (position?: import("./types/promotion").BannerPosition) => {
-    const query = position ? `?position=${encodeURIComponent(position)}` : "";
-    return request<import("./types/promotion").PromoBanner[]>(`/api/promotions/banners${query}`);
+  getActiveBanners: (position?: import("./types/promotion").BannerPosition, lang?: string) => {
+    const query = new URLSearchParams();
+    if (position) query.set("position", position);
+    if (lang) query.set("lang", lang);
+    const qs = query.toString();
+    return request<import("./types/promotion").PromoBanner[]>(`/api/promotions/banners${qs ? `?${qs}` : ""}`, { lang });
   },
 
-  getAvailableVouchers: () =>
-    request<import("./types/promotion").Voucher[]>("/api/promotions/vouchers/available"),
+  getAvailableVouchers: (lang?: string) =>
+    request<import("./types/promotion").Voucher[]>(`/api/promotions/vouchers/available${lang ? `?lang=${encodeURIComponent(lang)}` : ""}`, { lang }),
   validateVoucher: (body: {
     code: string;
     orderAmount: number;
@@ -713,11 +765,16 @@ export interface ReviewDto {
   replies: ReviewReplyDto[];
 }
 
+export interface PublicReviewDto extends Omit<ReviewDto, "customerId" | "orderId"> {
+  customerId: number | null;
+  orderId: number | null;
+}
+
 export interface ProductReviewSummaryDto {
   productId: number;
   averageRating: number;
   totalReviews: number;
-  reviews: ReviewDto[];
+  reviews: PublicReviewDto[];
 }
 
 export interface CreateReviewPayload {
@@ -757,6 +814,78 @@ export const reviewApi = {
   remove: (id: number) =>
     request<void>(`/api/reviews/${id}`, {
       method: "DELETE",
+    }),
+};
+
+export interface PublicProductRatingSummary {
+  averageRating: number;
+  reviewCount: number;
+}
+
+export interface PublicItemHighlightsResponse {
+  topProductIds: number[];
+  topComboIds: number[];
+  ratings: Record<string, PublicProductRatingSummary>;
+}
+
+export const reportPublicApi = {
+  getHighlights: () =>
+    request<PublicItemHighlightsResponse>("/api/reports/public/highlights"),
+};
+
+export interface AssistantProductCard {
+  id: number;
+  itemType: "PRODUCT" | "COMBO";
+  slug: string;
+  name: string;
+  price: number;
+  imageUrl?: string | null;
+  isSoldOut?: boolean;
+  kcal?: number | null;
+  spicyLevel?: number | null;
+  tags?: string[];
+  rating?: number | null;
+  reviewCount?: number | null;
+  quantitySold?: number | null;
+  storeId?: number | null;
+}
+
+export interface AssistantChatResponse {
+  sessionId: string;
+  reply: string;
+  locale: "vi" | "en";
+  blocked: boolean;
+  reason?: string | null;
+  recommendations: AssistantProductCard[];
+  suggestions: string[];
+  fallback?: boolean;
+}
+
+export interface AssistantHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+  recommendations?: AssistantProductCard[];
+  timestamp: string;
+}
+
+export interface AssistantHistoryResponse {
+  sessionId: string;
+  messages: AssistantHistoryMessage[];
+}
+
+export const assistantApi = {
+  chat: (payload: { message: string; sessionId?: string; storeId?: number; locale?: "vi" | "en" }) =>
+    request<AssistantChatResponse>("/api/assistant/chat", {
+      method: "POST",
+      lang: payload.locale,
+      body: JSON.stringify(payload),
+    }),
+  getHistory: (sessionId: string, lang?: string) =>
+    request<AssistantHistoryResponse>(`/api/assistant/history?sessionId=${encodeURIComponent(sessionId)}`, { lang }),
+  clearHistory: (sessionId: string, lang?: string) =>
+    request<{ cleared: boolean }>(`/api/assistant/history?sessionId=${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      lang,
     }),
 };
 

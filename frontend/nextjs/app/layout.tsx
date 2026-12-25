@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
-import { NextIntlClientProvider } from "next-intl";
-import { getLocale, getMessages } from "next-intl/server";
+import { getLocale } from "next-intl/server";
+import { normalizeLocale } from "@/lib/i18n/locale";
 import { resources } from "@/lib/i18n/resources";
+import { RuntimeIntlProvider } from "@/lib/i18n/runtime-intl-provider";
 import "./globals.css";
-import { Toaster } from "@/components/feedback";
 import "mapbox-gl/dist/mapbox-gl.css";
 import { LocationProvider } from "@/components/maps/location-provider";
 import "./order-theme.css";
@@ -14,27 +14,30 @@ import {
 import { OrderProvider } from "@/components/order/order-provider";
 import { SessionBoundary } from "@/components/auth/session-boundary";
 import { OrderDock } from "@/components/order/order-dock";
+import { ChatWidget } from "@/components/assistant/chat-widget";
 import { CustomerHeader } from "@/components/customer-header";
 import { CustomerFooter } from "@/components/customer-footer";
 import loaderStyles from "@/components/ui-loader/navigation-loader.module.css";
 
-export const metadata: Metadata = {
-  title: "Clucky — Crispy Outside, Happy Inside",
-  description:
-    resources.vi.business.layout.cluckyPremiumFriedChickenAndFastFoodOrderingPlatformCrispyOutsideHappy,
-  icons: {
-    icon: "/favicon.png",
-    apple: "/favicon.png",
-  },
-};
+export async function generateMetadata(): Promise<Metadata> {
+  const locale = normalizeLocale(await getLocale());
+  return {
+    title: "Clucky — Crispy Outside, Happy Inside",
+    description:
+      resources[locale].business.layout.cluckyPremiumFriedChickenAndFastFoodOrderingPlatformCrispyOutsideHappy,
+    icons: {
+      icon: "/favicon.png",
+      apple: "/favicon.png",
+    },
+  };
+}
 
 export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const locale = await getLocale();
-  const messages = await getMessages();
+  const locale = normalizeLocale(await getLocale());
   return (
     <html lang={locale}>
       <head>
@@ -50,8 +53,7 @@ export default async function RootLayout({
         />
       </head>
       <body>
-        <NextIntlClientProvider locale={locale} messages={messages} timeZone="Asia/Ho_Chi_Minh">
-        <Toaster locale={locale} />
+        <RuntimeIntlProvider initialLocale={locale}>
         <NavigationLoaderProvider>
           <LocationProvider><OrderProvider>
             <div className={loaderStyles.siteLayout}>
@@ -59,10 +61,11 @@ export default async function RootLayout({
               <NavigationContent><SessionBoundary>{children}</SessionBoundary></NavigationContent>
               <CustomerFooter />
               <OrderDock />
+              <ChatWidget />
             </div>
           </OrderProvider></LocationProvider>
         </NavigationLoaderProvider>
-        </NextIntlClientProvider>
+        </RuntimeIntlProvider>
       </body>
     </html>
   );

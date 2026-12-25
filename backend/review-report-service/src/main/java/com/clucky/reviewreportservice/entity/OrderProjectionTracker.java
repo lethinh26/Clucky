@@ -61,6 +61,22 @@ public class OrderProjectionTracker {
     @Column(name = "contributed", nullable = false)
     private boolean contributed = false;
 
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "pending_breakdown", columnDefinition = "jsonb")
+    private com.fasterxml.jackson.databind.JsonNode pendingBreakdown;
+
+    public com.fasterxml.jackson.databind.JsonNode getPendingBreakdown() { return pendingBreakdown; }
+    public void setPendingBreakdown(com.fasterxml.jackson.databind.JsonNode value) { pendingBreakdown = value; }
+
+    @Column(name = "items_contributed", nullable = false)
+    private boolean itemsContributed = false;
+
+    @Column(name = "cancelled_counted", nullable = false)
+    private boolean cancelledCounted = false;
+
+    @Column(name = "delivery_failed_counted", nullable = false)
+    private boolean deliveryFailedCounted = false;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt = Instant.now();
 
@@ -215,6 +231,30 @@ public class OrderProjectionTracker {
 
     public void setContributed(boolean contributed) {
         this.contributed = contributed;
+    }
+
+    public boolean isItemsContributed() {
+        return itemsContributed;
+    }
+
+    public void setItemsContributed(boolean itemsContributed) {
+        this.itemsContributed = itemsContributed;
+    }
+
+    public boolean isCancelledCounted() {
+        return cancelledCounted;
+    }
+
+    public void setCancelledCounted(boolean cancelledCounted) {
+        this.cancelledCounted = cancelledCounted;
+    }
+
+    public boolean isDeliveryFailedCounted() {
+        return deliveryFailedCounted;
+    }
+
+    public void setDeliveryFailedCounted(boolean deliveryFailedCounted) {
+        this.deliveryFailedCounted = deliveryFailedCounted;
     }
 
     public Instant getCreatedAt() {

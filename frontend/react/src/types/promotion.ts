@@ -1,3 +1,5 @@
+import type { LocalizedText } from '../lib/bilingual';
+
 export type VoucherType = 'PERCENT' | 'AMOUNT';
 export type VoucherScope = 'ALL' | 'STORE';
 export type VoucherStatus =
@@ -18,7 +20,9 @@ export interface AdminVoucher {
   usage?: number;
   maxUsage?: number | null;
   title?: string;
+  titleI18n?: LocalizedText;
   description?: string;
+  descriptionI18n?: LocalizedText | null;
   type: VoucherType;
   value: number;
   minOrderAmount: number;
@@ -26,12 +30,20 @@ export interface AdminVoucher {
   totalLimit?: number | null;
   usedCount: number;
   reservedCount?: number;
+  printable?: boolean;
+  maxPrintRatio?: number;
+  maxPrintPerStore?: number | null;
+  printedCount?: number;
+  printedUnredeemed?: number;
+  maxPrintableLimit?: number;
+  remainingPrintableQuota?: number;
   version?: number;
   startAt: string;
   endAt: string;
   scope: VoucherScope;
   storeId?: string | number | null;
   storeName?: string | null;
+  storeNameI18n?: LocalizedText | null;
   status: VoucherStatus | string;
   effectiveStatus?: VoucherStatus | string;
   createdBy?: string | number;
@@ -48,8 +60,10 @@ export interface VoucherPayload {
   code?: string | null;
   applicability?: 'ALL' | 'SELECTED';
   storeIds?: number[];
-  title?: string;
-  description?: string;
+  title?: string | LocalizedText;
+  titleI18n?: LocalizedText | null;
+  description?: string | LocalizedText | null;
+  descriptionI18n?: LocalizedText | null;
   type: VoucherType;
   value: number;
   minOrderAmount: number;
@@ -60,6 +74,65 @@ export interface VoucherPayload {
   scope: VoucherScope;
   storeId?: number | null;
   status?: VoucherStatus;
+  printable?: boolean;
+  maxPrintRatio?: number;
+  maxPrintPerStore?: number | null;
+}
+
+export type PrintBatchStatus = 'ACTIVE' | 'PARTIALLY_REVOKED' | 'REVOKED';
+
+export interface VoucherPrintQuota {
+  campaignId: number;
+  storeId?: number | null;
+  printable: boolean;
+  totalLimit?: number | null;
+  usedCount: number;
+  reservedCount: number;
+  printedCount: number;
+  printedUnredeemed: number;
+  maxPrintableLimit: number;
+  globalPrintableRemaining: number;
+  poolRemaining: number;
+  storePrintLimit?: number | null;
+  storePrintedCount: number;
+  maxPrintableNow: number;
+  multiStoreCampaign: boolean;
+}
+
+export interface VoucherPrintBatch {
+  id: number;
+  batchCode: string;
+  campaignId: number;
+  campaignTitle?: string | null;
+  campaignType?: VoucherType;
+  discountValue?: number;
+  minOrderAmount?: number;
+  maxDiscount?: number | null;
+  campaignStartAt?: string;
+  campaignEndAt?: string;
+  storeId?: number | null;
+  storeName?: string | null;
+  quantity: number;
+  allowedChannels: string;
+  status: PrintBatchStatus;
+  note?: string | null;
+  issuedCount: number;
+  reservedCount: number;
+  redeemedCount: number;
+  expiredCount: number;
+  revokedCount: number;
+  createdBy: number;
+  createdByRole: string;
+  createdAt: string;
+  revokedBy?: number | null;
+  revokedAt?: string | null;
+  revokeReason?: string | null;
+}
+
+export interface CreatePrintBatchPayload {
+  storeId?: number | null;
+  quantity: number;
+  note?: string | null;
 }
 
 export interface VoucherProposal {
@@ -87,6 +160,7 @@ export type BannerEffectiveStatus = 'ACTIVE' | 'UPCOMING' | 'EXPIRED' | 'DISABLE
 export interface PromoBanner {
   id: number;
   title: string;
+  titleI18n?: LocalizedText;
   imageUrl: string;
   imagePublicId?: string | null;
   linkUrl?: string | null;
@@ -104,7 +178,7 @@ export interface PromoBanner {
 }
 
 export interface BannerPayload {
-  title: string;
+  title: string | LocalizedText;
   linkUrl?: string | null;
   position: BannerPosition;
   displayOrder: number;

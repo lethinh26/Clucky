@@ -1,6 +1,7 @@
 param(
     [ValidateSet('up', 'stop', 'status', 'check')][string]$Action = 'up',
-    [string[]]$Services = @()
+    [string[]]$Services = @(),
+    [ValidateSet('', 'local', 'dev', 'prod')][string]$Profile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,8 @@ if (!(Test-Path -LiteralPath $localEnv)) {
         $random.GetBytes($bytes)
         $databasePassword = [Convert]::ToBase64String($bytes)
         $random.GetBytes($bytes)
+        $redisPassword = [Convert]::ToBase64String($bytes)
+        $random.GetBytes($bytes)
         $jwtSecret = [Convert]::ToBase64String($bytes)
     } finally {
         $random.Dispose()
@@ -45,14 +48,33 @@ if (!(Test-Path -LiteralPath $localEnv)) {
         'POSTGRES_USER=clucky'
         'DB_NAME=clucky'
         "POSTGRES_PASSWORD='$databasePassword'"
+        "REDIS_PASSWORD='$redisPassword'"
         "JWT_SECRET='$jwtSecret'"
         "FIREBASE_PROJECT_ID=$($credential.project_id)"
         'FRONTEND_CUSTOMER_URL=http://localhost:3000'
         'FRONTEND_ADMIN_URL=http://localhost:3001'
         'AUTH_COOKIE_SECURE=false'
+        'SPRING_PROFILES_ACTIVE=local'
     )
     [IO.File]::WriteAllLines($localEnv, $values, [Text.UTF8Encoding]::new($false))
     Write-Host 'Created private .env.docker; keep it for subsequent starts (database credentials must stay unchanged).'
+} elseif ((Get-Content -LiteralPath $localEnv -Raw) -notmatch '(?m)^REDIS_PASSWORD=') {
+    $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] 32
+        $random.GetBytes($bytes)
+        $redisPassword = [Convert]::ToBase64String($bytes)
+    } finally {
+        $random.Dispose()
+    }
+    Add-Content -LiteralPath $localEnv -Value "`nREDIS_PASSWORD='$redisPassword'" -Encoding UTF8
+    Write-Host 'Added generated REDIS_PASSWORD to existing .env.docker.'
+}
+$previousSpringProfile = $env:SPRING_PROFILES_ACTIVE
+$hadSpringProfile = Test-Path Env:SPRING_PROFILES_ACTIVE
+try {
+if ($Profile) {
+    $env:SPRING_PROFILES_ACTIVE = $Profile
 }
 $composeArgs = @('--project-name', 'clucky-local', '--project-directory', $PSScriptRoot,
     '--env-file', $frontendEnv, '--env-file', $localEnv,
@@ -60,6 +82,8 @@ $composeArgs = @('--project-name', 'clucky-local', '--project-directory', $PSScr
 $rendered = & docker compose @composeArgs config --format json
 if ($LASTEXITCODE -ne 0) { throw 'Docker Compose configuration failed.' }
 $configuration = ($rendered -join "`n") | ConvertFrom-Json
+$activeProfile = $configuration.services.'identity-service'.environment.SPRING_PROFILES_ACTIVE
+Write-Host "Active backend profile: $activeProfile"
 if ($configuration.services.customer.build.args.NEXT_PUBLIC_FIREBASE_PROJECT_ID -ne $credential.project_id -or
     $configuration.services.'identity-service'.environment.FIREBASE_PROJECT_ID -ne $credential.project_id) {
     throw 'Firebase project must match in frontend/nextjs/.env, .env.docker and the service account.'
@@ -75,7 +99,7 @@ foreach ($name in @('NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN', 'VITE_MAPBOX_ACCESS_TOKEN
 }
 if ($Action -eq 'check') {
     $mount = $configuration.services.'identity-service'.volumes | Where-Object target -eq '/run/secrets/firebase-service-account.json'
-    if (@($configuration.services.PSObject.Properties).Count -ne 18 -or !$mount.read_only -or
+    if (@($configuration.services.PSObject.Properties).Count -ne 19 -or !$mount.read_only -or
         $configuration.networks.default.name -ne 'clucky-local' -or
         $configuration.volumes.'postgres-data'.name -ne 'clucky-local-postgres-data' -or
         $configuration.services.'identity-service'.environment.AUTH_COOKIE_SECURE -ne 'false') {
@@ -106,4 +130,11 @@ if ($Action -eq 'up') {
 } else {
     & docker compose @composeArgs ps --all @Services
     if ($LASTEXITCODE -ne 0) { throw 'Docker Compose status failed.' }
+}
+} finally {
+    if ($hadSpringProfile) {
+        $env:SPRING_PROFILES_ACTIVE = $previousSpringProfile
+    } else {
+        Remove-Item Env:SPRING_PROFILES_ACTIVE -ErrorAction SilentlyContinue
+    }
 }

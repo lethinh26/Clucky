@@ -33,8 +33,12 @@ import reactor.core.publisher.Mono;
 public class SecurityConfig {
     @Bean
     ReactiveJwtDecoder jwtDecoder(JwtSettings settings, ReactiveStringRedisTemplate redis) {
-        byte[] key = settings.secret() == null ? new byte[0] : settings.secret().getBytes(StandardCharsets.UTF_8);
-        if (key.length < 32 || settings.secret().startsWith("change-") || settings.secret().contains("replace-")) {
+        String secret = settings.secret();
+        byte[] key = secret == null ? new byte[0] : secret.getBytes(StandardCharsets.UTF_8);
+        String lower = secret == null ? "" : secret.toLowerCase(java.util.Locale.ROOT);
+        if (key.length < 32 || lower.startsWith("change-") || lower.contains("change-me")
+                || lower.contains("replace-") || lower.contains("example")
+                || lower.contains("placeholder") || lower.contains("clucky-dev-secret")) {
             throw new IllegalStateException("Configure a strong JWT_SECRET with at least 32 bytes");
         }
         NimbusReactiveJwtDecoder decoder = NimbusReactiveJwtDecoder
@@ -66,7 +70,14 @@ public class SecurityConfig {
                                 "/api/catalog/products", "/api/catalog/products/{id}",
                                 "/api/catalog/combos", "/api/catalog/combos/{id}",
                                 "/api/promotions/banners", "/api/promotions/vouchers/available",
-                                "/api/reviews/products/{id}").permitAll()
+                                "/api/reviews/products/{id}",
+                                "/api/reports/public/highlights",
+                                "/api/reports/public/best-sellers",
+                                "/api/assistant/health",
+                                "/api/assistant/history").permitAll()
+                        .pathMatchers(HttpMethod.POST, "/api/assistant/chat").permitAll()
+                        .pathMatchers(HttpMethod.DELETE, "/api/assistant/history").permitAll()
+                        .pathMatchers("/api/assistant/admin/**").hasRole("ADMIN")
                         .pathMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/resend-otp", "/api/auth/verify-otp",
                                 "/api/auth/login", "/api/auth/refresh", "/api/auth/logout", "/api/auth/forgot-password",
                                 "/api/auth/reset-password", "/api/auth/google", "/api/auth/google/complete",
@@ -83,15 +94,22 @@ public class SecurityConfig {
                 .oauth2ResourceServer(resource -> resource.jwt(jwt -> jwt.jwtAuthenticationConverter(
                                 new ReactiveJwtAuthenticationConverterAdapter(converter)))
                         .authenticationEntryPoint((exchange, failure) -> error(exchange, mapper,
-                                HttpStatus.UNAUTHORIZED))
+                                isSessionStoreUnavailable(failure) ? HttpStatus.SERVICE_UNAVAILABLE : HttpStatus.UNAUTHORIZED))
                         .accessDeniedHandler((exchange, failure) -> error(exchange, mapper,
                                 HttpStatus.FORBIDDEN)))
                 .exceptionHandling(errors -> errors
                         .authenticationEntryPoint((exchange, failure) -> error(exchange, mapper,
-                                HttpStatus.UNAUTHORIZED))
+                                isSessionStoreUnavailable(failure) ? HttpStatus.SERVICE_UNAVAILABLE : HttpStatus.UNAUTHORIZED))
                         .accessDeniedHandler((exchange, failure) -> error(exchange, mapper,
                                 HttpStatus.FORBIDDEN)))
                 .build();
+    }
+
+    private static boolean isSessionStoreUnavailable(Throwable failure) {
+        for (Throwable cur = failure; cur != null; cur = cur.getCause()) {
+            if (cur instanceof AccessTokenValidator.SessionStoreUnavailableException) return true;
+        }
+        return false;
     }
 
     private Mono<Void> error(ServerWebExchange exchange, ObjectMapper mapper, HttpStatus status) {

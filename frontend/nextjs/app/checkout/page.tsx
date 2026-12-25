@@ -9,6 +9,7 @@ import { useNavigationRouter as useRouter } from "@/components/ui-loader/use-nav
 import Link from "@/components/ui-loader/navigation-link";
 import { Select } from "@base-ui/react/select";
 import { catalogApi, type StoreItem } from "@/lib/api";
+import { pickLocalized } from "@/lib/bilingual";
 import { coordinates, emptyAddress, formatAddress, locationApi, profileApi, type Coordinates } from "@/lib/locations";
 import { CheckoutAddress } from "@/components/maps/checkout-address";
 import { BranchMap } from "@/components/maps/branch-map";
@@ -46,6 +47,7 @@ import {
 } from "lucide-react";
 
 const checkoutAttemptStorage = "clucky:checkout-idempotency:v1";
+const checkoutDraftStorage = "clucky:checkout-draft:v1";
 
 export default function CheckoutPage() {
   const t = useTranslations();
@@ -58,11 +60,13 @@ export default function CheckoutPage() {
   const router = useRouter();
   const { items, subtotal, ready, cartPending, createOrder } = useOrder();
   const [stores, setStores] = useState<StoreItem[]>(FALLBACK_STORES as StoreItem[]);
-  const [selectedStore, setSelectedStore] = useState<string>(String(FALLBACK_STORES[0]?.id || 1));
+  const [selectedStore, setSelectedStore] = useState<string>("");
   const [storesError, setStoresError] = useState(false);
   useFeedback(storesError && t("maps.storesError"));
   const [storesReload, setStoresReload] = useState(0);
   const [deliveryPoint, setDeliveryPoint] = useState<Coordinates | null>(null);
+  const [geocodeError, setGeocodeError] = useState(false);
+  const [geocodeReload, setGeocodeReload] = useState(0);
 
   const cartStoreId = useMemo(() => {
     const itemWithStore = items.find((it) => (it as { storeId?: number | string }).storeId != null);
@@ -82,16 +86,16 @@ export default function CheckoutPage() {
   useEffect(() => {
     let active = true;
     setStoresError(false);
-    catalogApi.getStores(false)
+    catalogApi.getStores(false, locale)
       .then((data) => {
         if (!active) return;
         if (Array.isArray(data) && data.length > 0) {
           setStores(data);
           setSelectedStore((prev) => {
             const preferred = cartStoreId || urlStoreId || prev;
-            const exists = data.some((s) => String(s.id) === preferred);
-            if (exists) return preferred;
-            return data.some((s) => String(s.id) === prev) ? prev : String(data[0].id);
+            if (preferred && data.some((s) => String(s.id) === preferred)) return preferred;
+            if (prev && data.some((s) => String(s.id) === prev)) return prev;
+            return "";
           });
         }
       })
@@ -100,7 +104,7 @@ export default function CheckoutPage() {
         if (active) setStoresError(true);
       });
     return () => { active = false; };
-  }, [storesReload, cartStoreId, urlStoreId]);
+  }, [storesReload, cartStoreId, urlStoreId, locale]);
 
   useEffect(() => {
     const targetStore = cartStoreId || urlStoreId;
@@ -117,11 +121,12 @@ export default function CheckoutPage() {
 
   const storeClosedReason = useMemo(() => {
     if (!currentStoreObj) return null;
+    const localizedStoreName = pickLocalized(currentStoreObj.nameI18n, currentStoreObj.name, locale);
     const openTime = (currentStoreObj.openTime || "09:00").slice(0, 5);
     const closeTime = (currentStoreObj.closeTime || "22:30").slice(0, 5);
     if (currentStoreObj.status && currentStoreObj.status !== "OPEN") {
       return t("business.checkout.storeClosedTempBanner", {
-        storeName: currentStoreObj.name,
+        storeName: localizedStoreName,
         openTime,
         closeTime,
       });
@@ -148,18 +153,19 @@ export default function CheckoutPage() {
     }
     if (currentStoreObj.isOpenNow === false || !withinHours) {
       return t("business.checkout.storeClosedHoursBanner", {
-        storeName: currentStoreObj.name,
+        storeName: localizedStoreName,
         openTime,
         closeTime,
       });
     }
     return null;
-  }, [currentStoreObj, t]);
+  }, [currentStoreObj, t, locale]);
 
   const payloadItems = useMemo(() => {
     if (!items.length) return [];
     try {
-      const sanitized = items.map((item) => {
+      const sanitized = [];
+      for (const item of items) {
         let prodId = item.productId;
         let comboId = item.comboId;
         if (prodId == null && comboId == null) {
@@ -168,22 +174,22 @@ export default function CheckoutPage() {
             if (item.itemType === "COMBO") comboId = numId;
             else prodId = numId;
           } else {
-            prodId = 1;
+            return null;
           }
         }
-        return {
+        sanitized.push({
           ...item,
           productId: prodId,
           comboId: comboId,
           quantity: item.quantity > 0 ? item.quantity : 1,
           optionIds: (item.optionIds || []).filter((id) => Number.isSafeInteger(Number(id)) && Number(id) > 0).map(Number),
           toppingIds: (item.toppingIds || []).filter((id) => Number.isSafeInteger(Number(id)) && Number(id) > 0).map(Number),
-        };
-      });
+        });
+      }
       return sanitized.map(toCartPayload);
     } catch (err) {
       console.warn("Payload mapping error:", err);
-      return [];
+      return null;
     }
   }, [items]);
   useNavigationTask(!ready);
@@ -204,6 +210,24 @@ export default function CheckoutPage() {
   const [paymentMethod, setPaymentMethod] =
     useState<PaymentMethod>("BANK_TRANSFER");
   const [orderNote, setOrderNote] = useState("");
+  const draftRestoredRef = useRef(false);
+
+  useEffect(() => {
+    if (draftRestoredRef.current || typeof window === "undefined") return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = window.sessionStorage.getItem(checkoutDraftStorage);
+      if (!raw) return;
+      const draft = JSON.parse(raw);
+      if (draft?.orderType === "DELIVERY" || draft?.orderType === "PICKUP") setOrderType(draft.orderType);
+      if (typeof draft?.receiverName === "string") setReceiverName(draft.receiverName);
+      if (typeof draft?.receiverPhone === "string") setReceiverPhone(draft.receiverPhone);
+      if (typeof draft?.deliveryAddress === "string") setDeliveryAddress(draft.deliveryAddress);
+      if (draft?.paymentMethod === "BANK_TRANSFER" || draft?.paymentMethod === "COD") setPaymentMethod(draft.paymentMethod);
+      if (typeof draft?.orderNote === "string") setOrderNote(draft.orderNote);
+      window.sessionStorage.removeItem(checkoutDraftStorage);
+    } catch { /* Ignore invalid sessionStorage draft */ }
+  }, []);
 
   useEffect(() => {
     if (userId === undefined) return;
@@ -277,8 +301,12 @@ export default function CheckoutPage() {
       else if (amount < minimum) reason = vouchersText("checkoutReasonMinimum", { amount: formatPrice(minimum - amount) });
       return { voucher, discount, eligible: !reason, reason };
     }).sort((a, b) => Number(b.eligible) - Number(a.eligible)
-      || b.discount - a.discount || a.voucher.campaign.title.localeCompare(b.voucher.campaign.title));
-  }, [myVouchers, selectedStore, subtotal, formatPrice, vouchersText]);
+      || b.discount - a.discount
+      || pickLocalized(a.voucher.campaign.titleI18n, a.voucher.campaign.title, locale).localeCompare(
+        pickLocalized(b.voucher.campaign.titleI18n, b.voucher.campaign.title, locale),
+        locale
+      ));
+  }, [myVouchers, selectedStore, subtotal, formatPrice, vouchersText, locale]);
   const selectedVoucher = voucherOptions.find(option => option.eligible && option.voucher.instanceId === selectedVoucherId)?.voucher ?? null;
   const bestVoucherId = voucherOptions.find(option => option.eligible && option.discount > 0)?.voucher.instanceId;
   const estimatedVoucherDiscount = selectedVoucher ? (voucherOptions.find(option => option.voucher.instanceId === selectedVoucher.instanceId)?.discount ?? 0) : 0;
@@ -327,24 +355,34 @@ export default function CheckoutPage() {
   const effectiveDeliveryPoint = deliveryPoint;
 
   useEffect(() => {
-    if (orderType !== "DELIVERY" || deliveryPoint || deliveryAddress.trim().length < 8) return;
+    if (orderType !== "DELIVERY" || deliveryPoint || deliveryAddress.trim().length < 8) {
+      setGeocodeError(false);
+      return;
+    }
     const controller = new AbortController();
+    setGeocodeError(false);
     const timer = setTimeout(() => {
       locationApi
         .search(deliveryAddress.trim(), locale, controller.signal, storePoint)
         .then((places) => {
-          if (!controller.signal.aborted && places?.[0]) {
-            const pt = coordinates(places[0]);
-            if (pt) setDeliveryPoint(pt);
+          if (controller.signal.aborted) return;
+          const pt = places?.[0] ? coordinates(places[0]) : null;
+          if (pt) {
+            setDeliveryPoint(pt);
+            setGeocodeError(false);
+          } else {
+            setGeocodeError(true);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!controller.signal.aborted) setGeocodeError(true);
+        });
     }, 600);
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [orderType, deliveryAddress, deliveryPoint, locale, storePoint]);
+  }, [orderType, deliveryAddress, deliveryPoint, locale, storePoint, geocodeReload]);
 
   const previewPayload = useMemo(() => ({
     storeId: Number(selectedStore), type: orderType, items: payloadItems ?? [],
@@ -414,6 +452,16 @@ export default function CheckoutPage() {
     setSubmitError(null);
 
     if (!isAuthenticated) {
+      try {
+        window.sessionStorage.setItem(checkoutDraftStorage, JSON.stringify({
+          orderType,
+          receiverName,
+          receiverPhone,
+          deliveryAddress,
+          paymentMethod,
+          orderNote,
+        }));
+      } catch { /* Storage may be disabled */ }
       submitLock.current = false;
       setSubmitting(false);
       setSubmitError(t("errors.UNAUTHENTICATED"));
@@ -461,6 +509,7 @@ export default function CheckoutPage() {
       const backendOrder = await createOrder(payload, attempt.key);
       checkoutAttempt.current = null;
       try { window.sessionStorage.removeItem(checkoutAttemptStorage); } catch {}
+      try { window.sessionStorage.removeItem(checkoutDraftStorage); } catch {}
       const targetId = String(backendOrder.id);
       notify.success(t("common.feedback.orderCreated"));
       router.push(`/orders/${targetId}`);
@@ -496,7 +545,7 @@ export default function CheckoutPage() {
           </p>
         </div>
 
-        {!ready || submitting ? (
+        {!ready ? (
           <div className="order-skeleton" aria-hidden="true" />
         ) : !items.length ? (
           <div className="order-empty">
@@ -634,7 +683,7 @@ export default function CheckoutPage() {
                     }}
                     items={stores.map((store) => ({
                       value: String(store.id),
-                      label: store.name,
+                      label: pickLocalized(store.nameI18n, store.name, locale),
                     }))}
                   >
                     <Select.Trigger
@@ -660,36 +709,39 @@ export default function CheckoutPage() {
                       >
                         <Select.Popup className={styles.storePopup}>
                           <Select.List className={styles.storeList}>
-                            {stores.map((store) => (
-                              <Select.Item
-                                key={store.id}
-                                value={String(store.id)}
-                                label={store.name}
-                                className={styles.storeOption}
-                              >
-                                <span
-                                  className={styles.storeOptionIcon}
-                                  aria-hidden="true"
+                            {stores.map((store) => {
+                              const storeName = pickLocalized(store.nameI18n, store.name, locale);
+                              return (
+                                <Select.Item
+                                  key={store.id}
+                                  value={String(store.id)}
+                                  label={storeName}
+                                  className={styles.storeOption}
                                 >
-                                  <Store size={19} />
-                                </span>
-                                <div className={styles.storeOptionContent}>
-                                  <Select.ItemText
-                                    className={styles.storeOptionName}
+                                  <span
+                                    className={styles.storeOptionIcon}
+                                    aria-hidden="true"
                                   >
-                                    {store.name}
-                                  </Select.ItemText>
-                                  <span className={styles.storeOptionAddress}>
-                                    {store.address}
+                                    <Store size={19} />
                                   </span>
-                                </div>
-                                <Select.ItemIndicator
-                                  className={styles.storeCheck}
-                                >
-                                  <Check size={18} strokeWidth={2.5} />
-                                </Select.ItemIndicator>
-                              </Select.Item>
-                            ))}
+                                  <div className={styles.storeOptionContent}>
+                                    <Select.ItemText
+                                      className={styles.storeOptionName}
+                                    >
+                                      {storeName}
+                                    </Select.ItemText>
+                                    <span className={styles.storeOptionAddress}>
+                                      {store.address}
+                                    </span>
+                                  </div>
+                                  <Select.ItemIndicator
+                                    className={styles.storeCheck}
+                                  >
+                                    <Check size={18} strokeWidth={2.5} />
+                                  </Select.ItemIndicator>
+                                </Select.Item>
+                              );
+                            })}
                           </Select.List>
                         </Select.Popup>
                       </Select.Positioner>
@@ -753,13 +805,21 @@ export default function CheckoutPage() {
                         "business.checkout.houseNumberStreetWardDistrict",
                       )}
                     />
+                    {geocodeError && orderType === "DELIVERY" && !deliveryPoint && deliveryAddress.trim().length >= 8 && (
+                      <p role="status" style={{ fontSize: 13, color: "#92400e", marginTop: 6 }}>
+                        {shippingText("statuses.LOCATION_REQUIRED")}{" "}
+                        <button type="button" onClick={() => setGeocodeReload((v) => v + 1)} style={{ textDecoration: "underline", fontWeight: 600 }}>
+                          {t("maps.retry")}
+                        </button>
+                      </p>
+                    )}
                   </div>
                 ) : null}
                 {orderType === "DELIVERY" ? <DeliveryPanel store={stores.find(store => String(store.id) === selectedStore)} pin={effectiveDeliveryPoint}
                   quote={deliveryCheck} loading={previewLoading} error={Boolean(previewError)} onPickup={() => setOrderType("PICKUP")}
                   onRetry={() => { setPreviewReload(value => value + 1); setStoresReload(value => value + 1); }} />
                   : <><p className={styles.pickupHint}><Store size={17} aria-hidden="true" />{shippingText("pickupHint")}</p>
-                    {storePoint && <div style={{ height: 240, marginBottom: 20 }}><BranchMap points={[{ ...storePoint, id: selectedStore, label: stores.find(store => String(store.id) === selectedStore)?.name ?? "Clucky" }]} selectedId={selectedStore} /></div>}</>}
+                    {storePoint && <div style={{ height: 240, marginBottom: 20 }}><BranchMap points={[{ ...storePoint, id: selectedStore, label: currentStoreObj ? pickLocalized(currentStoreObj.nameI18n, currentStoreObj.name, locale) : "Clucky" }]} selectedId={selectedStore} /></div>}</>}
                 {storesError && <p role="alert">{t("maps.storesError")} <button type="button" onClick={() => setStoresReload(value => value + 1)}>{t("maps.retry")}</button></p>}
                 {!selectedStore && <p role="status">{t("maps.pickStore")}</p>}
 
@@ -806,7 +866,11 @@ export default function CheckoutPage() {
                     <Select.Trigger id="checkout-voucher" type="button" aria-label={vouchersText("checkoutLabel")} className={styles.voucherTrigger}>
                       <span className={styles.voucherTriggerIcon}><TicketPercent size={19} aria-hidden="true" /></span>
                       <Select.Value className={styles.voucherSelected}>
-                        <span className={styles.voucherSelectedName}>{selectedVoucher?.campaign.title ?? vouchersText("checkoutNone")}</span>
+                        <span className={styles.voucherSelectedName}>
+                          {selectedVoucher
+                            ? pickLocalized(selectedVoucher.campaign.titleI18n, selectedVoucher.campaign.title, locale)
+                            : vouchersText("checkoutNone")}
+                        </span>
                         {selectedVoucher && <strong className={styles.voucherSelectedDiscount}>
                           −{formatPrice(voucherOptions.find(option => option.voucher.instanceId === selectedVoucherId)?.discount ?? 0)}
                         </strong>}
@@ -819,10 +883,11 @@ export default function CheckoutPage() {
                           <Select.List className={styles.voucherList}>
                             {voucherOptions.map(option => {
                               const campaign = option.voucher.campaign;
+                              const campaignTitle = pickLocalized(campaign.titleI18n, campaign.title, locale);
                               return <Select.Item key={option.voucher.instanceId} value={option.voucher.instanceId}
-                                label={campaign.title} disabled={!option.eligible} className={styles.voucherOption}>
+                                label={campaignTitle} disabled={!option.eligible} className={styles.voucherOption}>
                                 <span className={styles.voucherOptionContent}>
-                                  <Select.ItemText className={styles.voucherOptionTitle}>{campaign.title}</Select.ItemText>
+                                  <Select.ItemText className={styles.voucherOptionTitle}>{campaignTitle}</Select.ItemText>
                                   <span className={styles.voucherOptionTerms}>
                                     {campaign.type === "PERCENT"
                                       ? vouchersText("checkoutPercentOff", { percent: campaign.value })
@@ -866,7 +931,7 @@ export default function CheckoutPage() {
                 )}
                 {selectedVoucher && (
                   <div className={styles.appliedVoucher}>
-                    <span><Check size={16} aria-hidden="true" />{vouchersText("checkoutApplied", { title: selectedVoucher.campaign.title })}</span>
+                    <span><Check size={16} aria-hidden="true" />{vouchersText("checkoutApplied", { title: pickLocalized(selectedVoucher.campaign.titleI18n, selectedVoucher.campaign.title, locale) })}</span>
                   <button
                     type="button"
                     className={styles.removeVoucher}
@@ -1037,7 +1102,7 @@ export default function CheckoutPage() {
                   <div key={item.id} className={styles.miniItem}>
                     <FoodImage src={item.image} alt="" className={styles.miniImage} />
                     <div>
-                      <div className={styles.miniItemName}>{item.name}</div>
+                      <div className={styles.miniItemName}>{pickLocalized(item.nameI18n, item.name, locale)}</div>
                       <div className={styles.miniItemQty}>
                         SL: {item.quantity} {t("business.cart.servings")}
                       </div>

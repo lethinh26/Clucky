@@ -1,5 +1,7 @@
 package com.clucky.catalogstoreservice.service;
 
+import com.clucky.catalogstoreservice.config.LocaleResolverHelper;
+import com.clucky.catalogstoreservice.dto.LocalizedText;
 import com.clucky.catalogstoreservice.dto.ValidationDto;
 import com.clucky.catalogstoreservice.entity.*;
 import com.clucky.catalogstoreservice.repository.*;
@@ -46,6 +48,11 @@ public class ValidationService {
     }
 
     public ValidationDto.Response validateOrderItems(ValidationDto.Request request) {
+        return validateOrderItems(request, LocaleResolverHelper.currentRequestLang());
+    }
+
+    public ValidationDto.Response validateOrderItems(ValidationDto.Request request, String lang) {
+        boolean isEn = "en".equalsIgnoreCase(lang);
         ValidationDto.Response response = new ValidationDto.Response();
         List<ValidationDto.ValidatedItem> resultItems = new ArrayList<>();
         BigDecimal totalSubtotal = BigDecimal.ZERO;
@@ -53,7 +60,7 @@ public class ValidationService {
 
         if (request.getStoreId() == null) {
             response.setValid(false);
-            response.setMessage("storeId không được để trống!");
+            response.setMessage(isEn ? "storeId is required." : "storeId không được để trống!");
             return response;
         }
 
@@ -61,40 +68,59 @@ public class ValidationService {
         if (storeOpt.isEmpty()) {
             response.setValid(false);
             response.setStoreOpen(false);
-            response.setMessage("Không tìm thấy chi nhánh với mã: " + request.getStoreId());
+            response.setMessage(isEn
+                    ? "Store not found: " + request.getStoreId()
+                    : "Không tìm thấy chi nhánh với mã: " + request.getStoreId());
             return response;
         }
 
         Store store = storeOpt.get();
+        String storeName = store.resolveName(lang);
         if (!storeService.isStoreServingNow(store)) {
             response.setStoreOpen(false);
             response.setValid(false);
             String message;
             if (store.getStatus() == StoreStatus.INACTIVE) {
-                message = "Chi nhánh '" + store.getName() + "' hiện đã ngừng kinh doanh.";
+                message = isEn
+                        ? "Store '" + storeName + "' is currently inactive."
+                        : "Chi nhánh '" + storeName + "' hiện đã ngừng kinh doanh.";
             } else if (store.getStatus() == StoreStatus.CLOSED_TEMP) {
-                message = "Chi nhánh '" + store.getName() + "' hiện đang tạm đóng cửa.";
+                message = isEn
+                        ? "Store '" + storeName + "' is temporarily closed."
+                        : "Chi nhánh '" + storeName + "' hiện đang tạm đóng cửa.";
+            } else if (!"READY".equals(store.getAccountReadiness())) {
+                message = isEn
+                        ? "Store '" + storeName + "' is not ready for operations yet."
+                        : "Chi nhánh '" + storeName + "' hiện chưa sẵn sàng nhận đơn.";
             } else {
                 String openStr = store.getOpenTime() != null ? store.getOpenTime().format(TIME_FORMAT) : "";
                 String closeStr = store.getCloseTime() != null ? store.getCloseTime().format(TIME_FORMAT) : "";
-                message = "Chi nhánh '" + store.getName() + "' hiện đang ngoài giờ phục vụ (Giờ mở cửa: " + openStr + " - " + closeStr + "). Vui lòng quay lại trong giờ hoạt động.";
+                message = isEn
+                        ? "Store '" + storeName + "' is outside operating hours (Open hours: " + openStr + " - " + closeStr + "). Please return during service hours."
+                        : "Chi nhánh '" + storeName + "' hiện đang ngoài giờ phục vụ (Giờ mở cửa: " + openStr + " - " + closeStr + "). Vui lòng quay lại trong giờ hoạt động.";
             }
             response.setMessage(message);
         }
 
         if (request.getItems() == null || request.getItems().isEmpty()) {
             response.setValid(false);
-            response.setMessage("Danh sách món kiểm tra không được để trống!");
+            response.setMessage(isEn ? "Items list cannot be empty." : "Danh sách món kiểm tra không được để trống!");
             return response;
         }
 
-        // Aggregate total demanded quantities per product across standalone items and combos
         Map<Long, Long> totalDemandedQuantity = new HashMap<>();
         Map<Long, Combo> comboCache = new HashMap<>();
+        Set<Long> allProductIds = new LinkedHashSet<>();
 
         for (ValidationDto.ValidateItemRequest itemReq : request.getItems()) {
-            int qty = itemReq.getQuantity() != null && itemReq.getQuantity() > 0 ? itemReq.getQuantity() : 1;
+            if (itemReq == null || itemReq.getQuantity() == null || itemReq.getQuantity() <= 0) {
+                response.setValid(false);
+                response.setMessage(isEn ? "Item quantity must be greater than 0." : "Số lượng món phải lớn hơn 0.");
+                return response;
+            }
+            int qty = itemReq.getQuantity();
             if (itemReq.getProductId() != null) {
+                allProductIds.add(itemReq.getProductId());
                 totalDemandedQuantity.merge(itemReq.getProductId(), (long) qty, (current, added) -> current > Long.MAX_VALUE - added ? Long.MAX_VALUE : current + added);
             } else if (itemReq.getComboId() != null) {
                 Combo combo = comboCache.computeIfAbsent(itemReq.getComboId(), id ->
@@ -103,6 +129,7 @@ public class ValidationService {
                 if (combo != null && combo.getItems() != null) {
                     for (ComboItem ci : combo.getItems()) {
                         if (ci.getProduct() != null && ci.getProduct().getId() != null) {
+                            allProductIds.add(ci.getProduct().getId());
                             long compQty = (long) (ci.getQuantity() != null && ci.getQuantity() > 0 ? ci.getQuantity() : 1) * qty;
                             totalDemandedQuantity.merge(ci.getProduct().getId(), compQty, (current, added) -> current > Long.MAX_VALUE - added ? Long.MAX_VALUE : current + added);
                         }
@@ -111,47 +138,82 @@ public class ValidationService {
             }
         }
 
+        Map<Long, Product> productsById = allProductIds.isEmpty()
+                ? Map.of()
+                : productRepository.findAllById(allProductIds).stream()
+                        .filter(p -> p.getId() != null)
+                        .collect(Collectors.toMap(Product::getId, p -> p, (a, b) -> a));
+        Map<Long, StoreProduct> storeProductsByProductId = allProductIds.isEmpty()
+                ? Map.of()
+                : storeProductRepository.findByStoreIdAndProductIdIn(store.getId(), allProductIds).stream()
+                        .filter(sp -> sp.getProduct() != null && sp.getProduct().getId() != null)
+                        .collect(Collectors.toMap(sp -> sp.getProduct().getId(), sp -> sp, (a, b) -> a));
+        Map<Long, StoreInventory> storeInventoriesByProductId = allProductIds.isEmpty()
+                ? Map.of()
+                : storeInventoryRepository.findByStoreIdAndProductIdIn(store.getId(), allProductIds).stream()
+                        .filter(si -> si.getProduct() != null && si.getProduct().getId() != null)
+                        .collect(Collectors.toMap(si -> si.getProduct().getId(), si -> si, (a, b) -> a));
+        Map<Long, List<ProductOption>> optionsByProductId = allProductIds.isEmpty()
+                ? Map.of()
+                : optionRepository.findByProductIdIn(allProductIds).stream()
+                        .filter(opt -> opt.getProduct() != null && opt.getProduct().getId() != null)
+                        .collect(Collectors.groupingBy(opt -> opt.getProduct().getId()));
+        Map<Long, List<ProductTopping>> toppingsByProductId = allProductIds.isEmpty()
+                ? Map.of()
+                : toppingRepository.findByProductIdIn(allProductIds).stream()
+                        .filter(top -> top.getProduct() != null && top.getProduct().getId() != null)
+                        .collect(Collectors.groupingBy(top -> top.getProduct().getId()));
+
         for (ValidationDto.ValidateItemRequest itemReq : request.getItems()) {
             ValidationDto.ValidatedItem itemResult = new ValidationDto.ValidatedItem();
-            int qty = itemReq.getQuantity() != null && itemReq.getQuantity() > 0 ? itemReq.getQuantity() : 1;
+            int qty = itemReq.getQuantity();
             itemResult.setQuantity(qty);
 
             if (itemReq.getProductId() != null) {
-                // Validate Product
                 itemResult.setProductId(itemReq.getProductId());
                 if (itemReq.getComboSelections() != null && !itemReq.getComboSelections().isEmpty()) {
                     itemResult.setAvailable(false);
-                    itemResult.setReason("Tùy chọn combo chỉ được gửi cho món thuộc combo.");
+                    itemResult.setErrorCode("VALIDATION_ERROR");
+                    itemResult.setReason(isEn ? "Combo selections are only valid for combo items." : "Tùy chọn combo chỉ được gửi cho món thuộc combo.");
                     allValid = false;
                 }
-                Optional<Product> prodOpt = productRepository.findById(itemReq.getProductId());
-                if (prodOpt.isEmpty() || !Boolean.TRUE.equals(prodOpt.get().getIsActive())) {
+                Optional<Product> prodOpt = Optional.ofNullable(productsById.get(itemReq.getProductId()));
+                boolean categoryInactive = prodOpt.isPresent() && prodOpt.get().getCategory() != null
+                        && !Boolean.TRUE.equals(prodOpt.get().getCategory().getIsActive());
+                if (prodOpt.isEmpty() || !Boolean.TRUE.equals(prodOpt.get().getIsActive()) || categoryInactive) {
                     itemResult.setAvailable(false);
-                    itemResult.setReason("Món ăn không tồn tại hoặc đã ngừng phục vụ.");
+                    itemResult.setErrorCode("RESOURCE_NOT_FOUND");
+                    itemResult.setReason(isEn ? "Item does not exist or is no longer active." : "Món ăn không tồn tại hoặc đã ngừng phục vụ.");
                     allValid = false;
                 } else {
                     Product prod = prodOpt.get();
-                    itemResult.setName(prod.getName());
+                    itemResult.setName(prod.resolveName(lang));
+                    itemResult.setNameI18n(prod.getName());
 
-                    // Check availability & inventory strictly at store
-                    Optional<StoreProduct> spOpt = storeProductRepository.findByStoreIdAndProductId(store.getId(), prod.getId());
-                    Optional<StoreInventory> siOpt = storeInventoryRepository.findByStoreIdAndProductId(store.getId(), prod.getId());
+                    Optional<StoreProduct> spOpt = Optional.ofNullable(storeProductsByProductId.get(prod.getId()));
+                    Optional<StoreInventory> siOpt = Optional.ofNullable(storeInventoriesByProductId.get(prod.getId()));
 
                     if (spOpt.isEmpty()) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Món ăn không khả dụng tại chi nhánh này.");
+                        itemResult.setErrorCode("RESOURCE_NOT_FOUND");
+                        itemResult.setReason(isEn ? "Item is not available at this store." : "Món ăn không khả dụng tại chi nhánh này.");
                         allValid = false;
                     } else if (!Boolean.TRUE.equals(spOpt.get().getIsAvailable())) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Món ăn hiện không được bán tại chi nhánh này.");
+                        itemResult.setErrorCode("PRODUCT_OUT_OF_STOCK");
+                        itemResult.setReason(isEn ? "Item is currently disabled at this store." : "Món ăn hiện không được bán tại chi nhánh này.");
                         allValid = false;
                     } else if (Boolean.TRUE.equals(spOpt.get().getIsSoldOut())) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Món ăn đã hết hàng tại chi nhánh này.");
+                        itemResult.setInsufficientStock(true);
+                        itemResult.setErrorCode("PRODUCT_OUT_OF_STOCK");
+                        itemResult.setReason(isEn ? "Item is sold out at this store." : "Món ăn đã hết hàng tại chi nhánh này.");
                         allValid = false;
                     } else if (siOpt.isEmpty()) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Món ăn không có dữ liệu tồn kho tại chi nhánh này.");
+                        itemResult.setInsufficientStock(true);
+                        itemResult.setErrorCode("INSUFFICIENT_INVENTORY");
+                        itemResult.setReason(isEn ? "Item has no inventory record at this store." : "Món ăn không có dữ liệu tồn kho tại chi nhánh này.");
                         allValid = false;
                     } else {
                         siOpt.ifPresent(si -> itemResult.setInventoryVersion(si.getVersion()));
@@ -159,7 +221,9 @@ public class ValidationService {
                         long requiredStock = totalDemandedQuantity.getOrDefault(prod.getId(), (long) qty);
                         if (availableStock < requiredStock) {
                             itemResult.setAvailable(false);
-                            itemResult.setReason("Món ăn không đủ số lượng tồn kho tại chi nhánh.");
+                            itemResult.setInsufficientStock(true);
+                            itemResult.setErrorCode("INSUFFICIENT_INVENTORY");
+                            itemResult.setReason(isEn ? "Insufficient stock at this store." : "Món ăn không đủ số lượng tồn kho tại chi nhánh.");
                             allValid = false;
                         }
                     }
@@ -167,10 +231,9 @@ public class ValidationService {
                     BigDecimal unitPrice = spOpt.map(StoreProduct::getStorePrice).filter(Objects::nonNull).orElse(prod.getBasePrice());
                     itemResult.setUnitPrice(unitPrice);
 
-                    // Validate required option groups and reject invalid/foreign option IDs
-                    List<ProductOption> productOptions = optionRepository.findByProductId(prod.getId());
+                    List<ProductOption> productOptions = optionsByProductId.getOrDefault(prod.getId(), List.of());
                     Map<String, List<ProductOption>> groupMap = productOptions.stream()
-                            .collect(Collectors.groupingBy(ProductOption::getGroupName, LinkedHashMap::new, Collectors.toList()));
+                            .collect(Collectors.groupingBy(opt -> normalizedGroupKey(opt.getGroupName()), LinkedHashMap::new, Collectors.toList()));
                     Map<Long, ProductOption> validOptionMap = productOptions.stream()
                             .collect(Collectors.toMap(ProductOption::getId, o -> o));
 
@@ -183,31 +246,42 @@ public class ValidationService {
                         ProductOption opt = validOptionMap.get(optId);
                         if (opt == null) {
                             itemResult.setAvailable(false);
-                            itemResult.setReason("Tùy chọn (optionId=" + optId + ") không hợp lệ hoặc không thuộc món ăn này.");
+                            itemResult.setErrorCode("VALIDATION_ERROR");
+                            itemResult.setReason(isEn
+                                    ? "Option (optionId=" + optId + ") is invalid or does not belong to this item."
+                                    : "Tùy chọn (optionId=" + optId + ") không hợp lệ hoặc không thuộc món ăn này.");
                             allValid = false;
                             optionsValid = false;
                             break;
                         }
-                        if (!chosenGroups.add(opt.getGroupName())) {
+                        if (!chosenGroups.add(normalizedGroupKey(opt.getGroupName()))) {
                             itemResult.setAvailable(false);
-                            itemResult.setReason("Không thể chọn nhiều hơn 1 tùy chọn cho nhóm '" + opt.getGroupName() + "'.");
+                            itemResult.setErrorCode("VALIDATION_ERROR");
+                            itemResult.setReason(isEn
+                                    ? "Cannot select more than 1 option for group '" + opt.resolveGroupName(lang) + "'."
+                                    : "Không thể chọn nhiều hơn 1 tùy chọn cho nhóm '" + opt.resolveGroupName(lang) + "'.");
                             allValid = false;
                             optionsValid = false;
                             break;
                         }
                         optionExtras = optionExtras.add(opt.getExtraPrice());
                         itemResult.getOptionsSnapshot().add(new ValidationDto.OptionSnapshot(
-                                opt.getId(), opt.getGroupName(), opt.getName(), opt.getExtraPrice()));
+                                opt.getId(), opt.resolveGroupName(lang), opt.resolveName(lang), opt.getExtraPrice(),
+                                opt.getGroupName(), opt.getName()));
                     }
 
                     if (optionsValid) {
                         for (Map.Entry<String, List<ProductOption>> entry : groupMap.entrySet()) {
-                            String groupName = entry.getKey();
+                            String groupKey = entry.getKey();
                             boolean isRequired = entry.getValue().stream()
                                     .anyMatch(opt -> opt.getIsRequired() == null || Boolean.TRUE.equals(opt.getIsRequired()));
-                            if (isRequired && !chosenGroups.contains(groupName)) {
+                            if (isRequired && !chosenGroups.contains(groupKey)) {
+                                LocalizedText groupName = entry.getValue().getFirst().getGroupName();
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Thiếu tùy chọn bắt buộc cho nhóm '" + groupName + "'.");
+                                itemResult.setErrorCode("VALIDATION_ERROR");
+                                itemResult.setReason(isEn
+                                        ? "Missing required selection for group '" + LocalizedText.resolve(groupName, lang) + "'."
+                                        : "Thiếu tùy chọn bắt buộc cho nhóm '" + LocalizedText.resolve(groupName, lang) + "'.");
                                 allValid = false;
                                 optionsValid = false;
                                 break;
@@ -215,10 +289,9 @@ public class ValidationService {
                         }
                     }
 
-                    // Validate toppings and reject invalid/foreign topping IDs
                     BigDecimal toppingExtras = BigDecimal.ZERO;
                     boolean toppingsValid = true;
-                    List<ProductTopping> productToppings = toppingRepository.findByProductId(prod.getId());
+                    List<ProductTopping> productToppings = toppingsByProductId.getOrDefault(prod.getId(), List.of());
                     Map<Long, ProductTopping> validToppingMap = productToppings.stream()
                             .collect(Collectors.toMap(ProductTopping::getId, t -> t));
                     List<Long> requestedToppingIds = itemReq.getToppingIds() != null ? itemReq.getToppingIds() : Collections.emptyList();
@@ -227,14 +300,17 @@ public class ValidationService {
                         ProductTopping top = validToppingMap.get(topId);
                         if (top == null) {
                             itemResult.setAvailable(false);
-                            itemResult.setReason("Topping (toppingId=" + topId + ") không hợp lệ hoặc không thuộc món ăn này.");
+                            itemResult.setErrorCode("VALIDATION_ERROR");
+                            itemResult.setReason(isEn
+                                    ? "Topping (toppingId=" + topId + ") is invalid or does not belong to this item."
+                                    : "Topping (toppingId=" + topId + ") không hợp lệ hoặc không thuộc món ăn này.");
                             allValid = false;
                             toppingsValid = false;
                             break;
                         }
                         toppingExtras = toppingExtras.add(top.getExtraPrice());
                         itemResult.getToppingsSnapshot().add(new ValidationDto.ToppingSnapshot(
-                                top.getId(), top.getToppingName(), top.getExtraPrice()));
+                                top.getId(), top.resolveToppingName(lang), top.getExtraPrice(), top.getToppingName()));
                     }
 
                     if (optionsValid && toppingsValid && itemResult.isAvailable()) {
@@ -249,7 +325,6 @@ public class ValidationService {
                     }
                 }
             } else if (itemReq.getComboId() != null) {
-                // Validate Combo
                 itemResult.setComboId(itemReq.getComboId());
                 Combo combo = comboCache.computeIfAbsent(itemReq.getComboId(), id ->
                         comboRepository.findByIdWithItems(id).orElse(null)
@@ -257,57 +332,78 @@ public class ValidationService {
 
                 if (combo == null || !Boolean.TRUE.equals(combo.getIsActive())) {
                     itemResult.setAvailable(false);
-                    itemResult.setReason("Combo không tồn tại hoặc đã ngừng áp dụng.");
+                    itemResult.setErrorCode("RESOURCE_NOT_FOUND");
+                    itemResult.setReason(isEn ? "Combo does not exist or is no longer active." : "Combo không tồn tại hoặc đã ngừng áp dụng.");
                     allValid = false;
                 } else {
                     OffsetDateTime now = OffsetDateTime.now();
                     if (combo.getStartAt() != null && now.isBefore(combo.getStartAt())) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Combo chưa đến thời gian áp dụng.");
+                        itemResult.setErrorCode("VALIDATION_ERROR");
+                        itemResult.setReason(isEn ? "Combo is not active yet." : "Combo chưa đến thời gian áp dụng.");
                         allValid = false;
                     } else if (combo.getEndAt() != null && now.isAfter(combo.getEndAt())) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Combo đã hết thời gian áp dụng.");
+                        itemResult.setErrorCode("VALIDATION_ERROR");
+                        itemResult.setReason(isEn ? "Combo has expired." : "Combo đã hết thời gian áp dụng.");
                         allValid = false;
                     } else if (combo.getItems() == null || combo.getItems().isEmpty()) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Combo chưa có món thành phần.");
+                        itemResult.setErrorCode("VALIDATION_ERROR");
+                        itemResult.setReason(isEn ? "Combo has no items." : "Combo chưa có món thành phần.");
                         allValid = false;
                     } else {
-                        // Check availability and stock for each combo component
                         for (ComboItem ci : combo.getItems()) {
                             Product cp = ci.getProduct();
                             if (cp == null || !Boolean.TRUE.equals(cp.getIsActive())) {
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Món '" + (cp != null ? cp.getName() : "thành phần") + "' trong combo đã ngừng phục vụ.");
+                                itemResult.setErrorCode("RESOURCE_NOT_FOUND");
+                                String cpName = cp != null ? cp.resolveName(lang) : (isEn ? "component" : "thành phần");
+                                itemResult.setReason(isEn
+                                        ? "Combo component '" + cpName + "' is no longer active."
+                                        : "Món '" + cpName + "' trong combo đã ngừng phục vụ.");
                                 allValid = false;
                                 break;
                             }
 
-                            Optional<StoreProduct> spOpt = storeProductRepository.findByStoreIdAndProductId(store.getId(), cp.getId());
-                            Optional<StoreInventory> siOpt = storeInventoryRepository.findByStoreIdAndProductId(store.getId(), cp.getId());
+                            Optional<StoreProduct> spOpt = Optional.ofNullable(storeProductsByProductId.get(cp.getId()));
+                            Optional<StoreInventory> siOpt = Optional.ofNullable(storeInventoriesByProductId.get(cp.getId()));
 
                             if (spOpt.isEmpty()) {
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Món '" + cp.getName() + "' trong combo không khả dụng tại chi nhánh này.");
+                                itemResult.setErrorCode("RESOURCE_NOT_FOUND");
+                                itemResult.setReason(isEn
+                                        ? "Combo item '" + cp.resolveName(lang) + "' is unavailable at this store."
+                                        : "Món '" + cp.resolveName(lang) + "' trong combo không khả dụng tại chi nhánh này.");
                                 allValid = false;
                                 break;
                             }
                             if (!Boolean.TRUE.equals(spOpt.get().getIsAvailable())) {
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Món '" + cp.getName() + "' trong combo không được bán tại chi nhánh này.");
+                                itemResult.setErrorCode("PRODUCT_OUT_OF_STOCK");
+                                itemResult.setReason(isEn
+                                        ? "Combo item '" + cp.resolveName(lang) + "' is not on sale at this store."
+                                        : "Món '" + cp.resolveName(lang) + "' trong combo không được bán tại chi nhánh này.");
                                 allValid = false;
                                 break;
                             }
                             if (Boolean.TRUE.equals(spOpt.get().getIsSoldOut())) {
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Món '" + cp.getName() + "' trong combo đã hết hàng tại chi nhánh này.");
+                                itemResult.setInsufficientStock(true);
+                                itemResult.setErrorCode("PRODUCT_OUT_OF_STOCK");
+                                itemResult.setReason(isEn
+                                        ? "Combo item '" + cp.resolveName(lang) + "' is sold out at this store."
+                                        : "Món '" + cp.resolveName(lang) + "' trong combo đã hết hàng tại chi nhánh này.");
                                 allValid = false;
                                 break;
                             }
                             if (siOpt.isEmpty()) {
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Món '" + cp.getName() + "' trong combo không có dữ liệu tồn kho tại chi nhánh này.");
+                                itemResult.setInsufficientStock(true);
+                                itemResult.setErrorCode("INSUFFICIENT_INVENTORY");
+                                itemResult.setReason(isEn
+                                        ? "Combo item '" + cp.resolveName(lang) + "' has no inventory data at this store."
+                                        : "Món '" + cp.resolveName(lang) + "' trong combo không có dữ liệu tồn kho tại chi nhánh này.");
                                 allValid = false;
                                 break;
                             }
@@ -315,7 +411,11 @@ public class ValidationService {
                             long requiredStock = totalDemandedQuantity.getOrDefault(cp.getId(), 0L);
                             if (availableStock < requiredStock) {
                                 itemResult.setAvailable(false);
-                                itemResult.setReason("Món '" + cp.getName() + "' trong combo không đủ tồn kho tại chi nhánh.");
+                                itemResult.setInsufficientStock(true);
+                                itemResult.setErrorCode("INSUFFICIENT_INVENTORY");
+                                itemResult.setReason(isEn
+                                        ? "Combo item '" + cp.resolveName(lang) + "' has insufficient stock at this store."
+                                        : "Món '" + cp.resolveName(lang) + "' trong combo không đủ tồn kho tại chi nhánh.");
                                 allValid = false;
                                 break;
                             }
@@ -326,13 +426,17 @@ public class ValidationService {
                             || (itemReq.getToppingIds() != null && !itemReq.getToppingIds().isEmpty());
                     if (hasFlatSelections) {
                         itemResult.setAvailable(false);
-                        itemResult.setReason("Tùy chọn của combo phải được gửi theo từng comboItemId.");
+                        itemResult.setErrorCode("VALIDATION_ERROR");
+                        itemResult.setReason(isEn
+                                ? "Combo selections must be submitted per comboItemId."
+                                : "Tùy chọn của combo phải được gửi theo từng comboItemId.");
                         allValid = false;
                     } else {
                         ComboSelectionValidation selectionValidation = validateComboSelections(
-                                combo, itemReq.getComboSelections(), itemResult);
+                                combo, itemReq.getComboSelections(), itemResult, lang, optionsByProductId, toppingsByProductId);
                         if (!selectionValidation.valid()) {
                             itemResult.setAvailable(false);
+                            itemResult.setErrorCode("VALIDATION_ERROR");
                             itemResult.setReason(selectionValidation.reason());
                             allValid = false;
                         } else {
@@ -340,7 +444,8 @@ public class ValidationService {
                         }
                     }
 
-                    itemResult.setName(combo.getName());
+                    itemResult.setName(combo.resolveName(lang));
+                    itemResult.setNameI18n(combo.getName());
                     itemResult.setUnitPrice(combo.getComboPrice());
                     if (itemResult.isAvailable()) {
                         BigDecimal lineTotal = combo.getComboPrice().add(itemResult.getExtraPrice())
@@ -354,7 +459,8 @@ public class ValidationService {
                 }
             } else {
                 itemResult.setAvailable(false);
-                itemResult.setReason("Yêu cầu món thiếu cả productId và comboId.");
+                itemResult.setErrorCode("VALIDATION_ERROR");
+                itemResult.setReason(isEn ? "Item request is missing both productId and comboId." : "Yêu cầu món thiếu cả productId và comboId.");
                 allValid = false;
             }
 
@@ -373,9 +479,10 @@ public class ValidationService {
                     .orElse(null);
             response.setMessage(firstReason != null
                     ? firstReason
-                    : "Một số món trong giỏ hàng không khả dụng tại chi nhánh đã chọn.");
+                    : (isEn ? "Some items in your cart are unavailable at the selected store."
+                            : "Một số món trong giỏ hàng không khả dụng tại chi nhánh đã chọn."));
         } else if (response.isValid()) {
-            response.setMessage("Toàn bộ món ăn hợp lệ và sẵn sàng phục vụ.");
+            response.setMessage(isEn ? "All items are valid and ready to serve." : "Toàn bộ món ăn hợp lệ và sẵn sàng phục vụ.");
         }
 
         return response;
@@ -386,11 +493,16 @@ public class ValidationService {
     private ComboSelectionValidation validateComboSelections(
             Combo combo,
             List<ValidationDto.ComboSelectionRequest> requestedSelections,
-            ValidationDto.ValidatedItem itemResult) {
+            ValidationDto.ValidatedItem itemResult,
+            String lang,
+            Map<Long, List<ProductOption>> optionsByProductId,
+            Map<Long, List<ProductTopping>> toppingsByProductId) {
+        boolean isEn = "en".equalsIgnoreCase(lang);
         Map<Long, ComboItem> comboItemsById = new LinkedHashMap<>();
         for (ComboItem comboItem : combo.getItems()) {
             if (comboItem.getId() == null || comboItemsById.put(comboItem.getId(), comboItem) != null) {
-                return new ComboSelectionValidation(false, "Combo có thành phần không hợp lệ.", BigDecimal.ZERO);
+                return new ComboSelectionValidation(false,
+                        isEn ? "Combo contains an invalid component." : "Combo có thành phần không hợp lệ.", BigDecimal.ZERO);
             }
         }
 
@@ -400,11 +512,11 @@ public class ValidationService {
                 if (selection == null || selection.comboItemId() == null
                         || !comboItemsById.containsKey(selection.comboItemId())) {
                     return new ComboSelectionValidation(false,
-                            "comboItemId không thuộc combo đang được đặt.", BigDecimal.ZERO);
+                            isEn ? "comboItemId does not belong to this combo." : "comboItemId không thuộc combo đang được đặt.", BigDecimal.ZERO);
                 }
                 if (selectionsByItemId.put(selection.comboItemId(), selection) != null) {
                     return new ComboSelectionValidation(false,
-                            "Không thể gửi nhiều lựa chọn cho cùng một thành phần combo.", BigDecimal.ZERO);
+                            isEn ? "Duplicate selections submitted for the same combo item." : "Không thể gửi nhiều lựa chọn cho cùng một thành phần combo.", BigDecimal.ZERO);
                 }
             }
         }
@@ -413,28 +525,31 @@ public class ValidationService {
         for (ComboItem comboItem : combo.getItems()) {
             Product product = comboItem.getProduct();
             if (product == null || product.getId() == null) {
-                return new ComboSelectionValidation(false, "Món thành phần của combo không hợp lệ.", BigDecimal.ZERO);
+                return new ComboSelectionValidation(false,
+                        isEn ? "Invalid combo component item." : "Món thành phần của combo không hợp lệ.", BigDecimal.ZERO);
             }
 
             int componentQuantity = comboItem.getQuantity() != null && comboItem.getQuantity() > 0
                     ? comboItem.getQuantity() : 1;
-            List<ProductOption> productOptions = optionRepository.findByProductId(product.getId());
+            List<ProductOption> productOptions = optionsByProductId.getOrDefault(product.getId(), List.of());
             Map<Long, ProductOption> optionsById = productOptions.stream()
                     .collect(Collectors.toMap(ProductOption::getId, option -> option));
             Map<String, List<ProductOption>> optionsByGroup = productOptions.stream()
-                    .collect(Collectors.groupingBy(ProductOption::getGroupName, LinkedHashMap::new, Collectors.toList()));
+                    .collect(Collectors.groupingBy(opt -> normalizedGroupKey(opt.getGroupName()), LinkedHashMap::new, Collectors.toList()));
 
             ProductOption fixedOption = null;
             if (comboItem.getOptionId() != null) {
                 fixedOption = optionsById.get(comboItem.getOptionId());
                 if (fixedOption == null) {
                     return new ComboSelectionValidation(false,
-                            "Tùy chọn cố định của món '" + product.getName() + "' không còn hợp lệ.", BigDecimal.ZERO);
+                            isEn ? "Fixed option for '" + product.resolveName(lang) + "' is no longer valid."
+                                    : "Tùy chọn cố định của món '" + product.resolveName(lang) + "' không còn hợp lệ.", BigDecimal.ZERO);
                 }
                 itemResult.getComboOptionsSnapshot().add(new ValidationDto.ComboOptionSnapshot(
-                        comboItem.getId(), product.getId(), product.getName(), fixedOption.getId(),
-                        fixedOption.getGroupName(), fixedOption.getName(), BigDecimal.ZERO, BigDecimal.ZERO,
-                        componentQuantity, true));
+                        comboItem.getId(), product.getId(), product.resolveName(lang), fixedOption.getId(),
+                        fixedOption.resolveGroupName(lang), fixedOption.resolveName(lang), BigDecimal.ZERO, BigDecimal.ZERO,
+                        componentQuantity, true,
+                        product.getName(), fixedOption.getGroupName(), fixedOption.getName()));
             }
 
             ValidationDto.ComboSelectionRequest selection = selectionsByItemId.get(comboItem.getId());
@@ -442,79 +557,82 @@ public class ValidationService {
                     ? selection.optionIds() : List.of();
             Set<Long> seenOptionIds = new HashSet<>();
             Set<String> chosenGroups = new HashSet<>();
-            if (fixedOption != null) chosenGroups.add(fixedOption.getGroupName());
+            if (fixedOption != null) chosenGroups.add(normalizedGroupKey(fixedOption.getGroupName()));
             boolean hasDynamicOptionSelection = false;
             BigDecimal optionExtras = BigDecimal.ZERO;
 
             for (Long optionId : requestedOptionIds) {
                 if (optionId == null || !seenOptionIds.add(optionId)) {
                     return new ComboSelectionValidation(false,
-                            "Danh sách tùy chọn combo chứa mã trống hoặc bị lặp.", BigDecimal.ZERO);
+                            isEn ? "Combo option list contains null or duplicate IDs." : "Danh sách tùy chọn combo chứa mã trống hoặc bị lặp.", BigDecimal.ZERO);
                 }
                 ProductOption option = optionsById.get(optionId);
                 if (option == null) {
                     return new ComboSelectionValidation(false,
-                            "Tùy chọn (optionId=" + optionId + ") không thuộc món '" + product.getName() + "'.", BigDecimal.ZERO);
+                            isEn ? "Option (optionId=" + optionId + ") does not belong to '" + product.resolveName(lang) + "'."
+                                    : "Tùy chọn (optionId=" + optionId + ") không thuộc món '" + product.resolveName(lang) + "'.", BigDecimal.ZERO);
                 }
-                if (fixedOption != null && Objects.equals(option.getGroupName(), fixedOption.getGroupName())) {
+                String optionGroupKey = normalizedGroupKey(option.getGroupName());
+                if (fixedOption != null && Objects.equals(optionGroupKey, normalizedGroupKey(fixedOption.getGroupName()))) {
                     if (Objects.equals(option.getId(), fixedOption.getId())) {
-                        // The fixed option is already included in comboPrice. It may be echoed by a client,
-                        // but it is never charged as a customer-selected extra.
                         continue;
                     }
                     return new ComboSelectionValidation(false,
-                            "Nhóm '" + fixedOption.getGroupName() + "' đã có lựa chọn cố định trong combo.", BigDecimal.ZERO);
+                            isEn ? "Group '" + fixedOption.resolveGroupName(lang) + "' already has a fixed option in this combo."
+                                    : "Nhóm '" + fixedOption.resolveGroupName(lang) + "' đã có lựa chọn cố định trong combo.", BigDecimal.ZERO);
                 }
-                if (!chosenGroups.add(option.getGroupName())) {
+                if (!chosenGroups.add(optionGroupKey)) {
                     return new ComboSelectionValidation(false,
-                            "Không thể chọn nhiều hơn 1 tùy chọn cho nhóm '" + option.getGroupName() + "'.", BigDecimal.ZERO);
+                            isEn ? "Cannot select more than 1 option for group '" + option.resolveGroupName(lang) + "'."
+                                    : "Không thể chọn nhiều hơn 1 tùy chọn cho nhóm '" + option.resolveGroupName(lang) + "'.", BigDecimal.ZERO);
                 }
                 hasDynamicOptionSelection = true;
                 BigDecimal optionExtra = option.getExtraPrice() != null ? option.getExtraPrice() : BigDecimal.ZERO;
                 optionExtras = optionExtras.add(optionExtra);
                 itemResult.getComboOptionsSnapshot().add(new ValidationDto.ComboOptionSnapshot(
-                        comboItem.getId(), product.getId(), product.getName(), option.getId(),
-                        option.getGroupName(), option.getName(),
+                        comboItem.getId(), product.getId(), product.resolveName(lang), option.getId(),
+                        option.resolveGroupName(lang), option.resolveName(lang),
                         optionExtra.multiply(BigDecimal.valueOf(componentQuantity)), optionExtra,
-                        componentQuantity, false));
+                        componentQuantity, false,
+                        product.getName(), option.getGroupName(), option.getName()));
             }
 
-            // Required groups remain optional for legacy combos. If a customer starts choosing
-            // dynamic options for this component, enforce the required groups that are not fixed.
-            if (hasDynamicOptionSelection) {
-                for (Map.Entry<String, List<ProductOption>> group : optionsByGroup.entrySet()) {
-                    boolean required = group.getValue().stream()
-                            .anyMatch(option -> option.getIsRequired() == null || Boolean.TRUE.equals(option.getIsRequired()));
-                    if (required && !chosenGroups.contains(group.getKey())) {
-                        return new ComboSelectionValidation(false,
-                                "Thiếu tùy chọn bắt buộc cho món '" + product.getName() + "', nhóm '" + group.getKey() + "'.",
-                                BigDecimal.ZERO);
-                    }
+            for (Map.Entry<String, List<ProductOption>> group : optionsByGroup.entrySet()) {
+                boolean required = group.getValue().stream()
+                        .anyMatch(option -> option.getIsRequired() == null || Boolean.TRUE.equals(option.getIsRequired()));
+                if (required && !chosenGroups.contains(group.getKey())) {
+                    LocalizedText groupName = group.getValue().getFirst().getGroupName();
+                    return new ComboSelectionValidation(false,
+                            isEn ? "Missing required option for '" + product.resolveName(lang) + "', group '" + LocalizedText.resolve(groupName, lang) + "'."
+                                    : "Thiếu tùy chọn bắt buộc cho món '" + product.resolveName(lang) + "', nhóm '" + LocalizedText.resolve(groupName, lang) + "'.",
+                            BigDecimal.ZERO);
                 }
             }
 
             List<Long> requestedToppingIds = selection != null && selection.toppingIds() != null
                     ? selection.toppingIds() : List.of();
             Set<Long> seenToppingIds = new HashSet<>();
-            Map<Long, ProductTopping> toppingsById = toppingRepository.findByProductId(product.getId()).stream()
+            Map<Long, ProductTopping> toppingsById = toppingsByProductId.getOrDefault(product.getId(), List.of()).stream()
                     .collect(Collectors.toMap(ProductTopping::getId, topping -> topping));
             BigDecimal toppingExtras = BigDecimal.ZERO;
             for (Long toppingId : requestedToppingIds) {
                 if (toppingId == null || !seenToppingIds.add(toppingId)) {
                     return new ComboSelectionValidation(false,
-                            "Danh sách topping combo chứa mã trống hoặc bị lặp.", BigDecimal.ZERO);
+                            isEn ? "Combo topping list contains null or duplicate IDs." : "Danh sách topping combo chứa mã trống hoặc bị lặp.", BigDecimal.ZERO);
                 }
                 ProductTopping topping = toppingsById.get(toppingId);
                 if (topping == null) {
                     return new ComboSelectionValidation(false,
-                            "Topping (toppingId=" + toppingId + ") không thuộc món '" + product.getName() + "'.", BigDecimal.ZERO);
+                            isEn ? "Topping (toppingId=" + toppingId + ") does not belong to '" + product.resolveName(lang) + "'."
+                                    : "Topping (toppingId=" + toppingId + ") không thuộc món '" + product.resolveName(lang) + "'.", BigDecimal.ZERO);
                 }
                 BigDecimal toppingExtra = topping.getExtraPrice() != null ? topping.getExtraPrice() : BigDecimal.ZERO;
                 toppingExtras = toppingExtras.add(toppingExtra);
                 itemResult.getComboToppingsSnapshot().add(new ValidationDto.ComboToppingSnapshot(
-                        comboItem.getId(), product.getId(), product.getName(), topping.getId(),
-                        topping.getToppingName(), toppingExtra.multiply(BigDecimal.valueOf(componentQuantity)),
-                        toppingExtra, componentQuantity));
+                        comboItem.getId(), product.getId(), product.resolveName(lang), topping.getId(),
+                        topping.resolveToppingName(lang), toppingExtra.multiply(BigDecimal.valueOf(componentQuantity)),
+                        toppingExtra, componentQuantity,
+                        product.getName(), topping.getToppingName()));
             }
 
             totalExtraPrice = totalExtraPrice.add(optionExtras.add(toppingExtras)
@@ -522,5 +640,13 @@ public class ValidationService {
         }
 
         return new ComboSelectionValidation(true, null, totalExtraPrice);
+    }
+
+    private static String normalizedGroupKey(LocalizedText groupName) {
+        if (groupName == null) {
+            return "|";
+        }
+        return LocalizedText.normalizeForSearch(groupName.vi()) + "|"
+                + LocalizedText.normalizeForSearch(groupName.en());
     }
 }

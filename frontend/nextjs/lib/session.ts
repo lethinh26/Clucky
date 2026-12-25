@@ -1,3 +1,5 @@
+import { getBrowserLocale } from "./i18n/locale";
+
 export interface SessionUser {
   userId: number;
   role: "CUSTOMER" | "ADMIN" | "STORE_MANAGER" | "STAFF";
@@ -33,7 +35,12 @@ export function subscribeSession(listener: () => void) {
 function publish(user: SessionUser | null, broadcast = false) {
   const changed = state.user?.userId !== user?.userId;
   if (changed && state.user && typeof window !== "undefined") {
-    try { localStorage.removeItem(`clucky_profile_ui_v1:${state.user.userId}`); } catch {}
+    try {
+      localStorage.removeItem(`clucky_profile_ui_v1:${state.user.userId}`);
+      localStorage.removeItem("clucky_assistant_session_id");
+      localStorage.removeItem("clucky_guest_session_id");
+      sessionStorage.removeItem("clucky:checkout-draft:v1");
+    } catch {}
   }
   state = { user, ready: true, error: null, revision: state.revision + (changed ? 1 : 0) };
   listeners.forEach(listener => listener());
@@ -68,6 +75,9 @@ async function send<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("X-Clucky-Client", client);
   headers.delete("Authorization");
+  if (!headers.has("Accept-Language")) {
+    headers.set("Accept-Language", typeof document === "undefined" ? "vi" : getBrowserLocale());
+  }
   if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   let response: Response;
   try {
@@ -119,13 +129,14 @@ export async function sessionRequest<T>(path: string, options: RequestInit = {})
   const authenticatedAuthRoute = path === "/api/auth/change-password/request"
     || path === "/api/auth/change-password/confirm";
   const publicRead = (!options.method || options.method === "GET")
-    && /^\/api\/(?:legal\/public\/(?:status|TERMS_OF_SERVICE|PRIVACY_POLICY)|stores(?:\/\d+)?|catalog\/(?:products|categories|combos)(?:\/\d+)?|reviews\/products\/\d+|promotions\/banners)(?:\?|$)/.test(path);
+    && /^\/api\/(?:legal\/public\/(?:status|TERMS_OF_SERVICE|PRIVACY_POLICY)|stores(?:\/\d+)?|catalog\/(?:products|categories|combos)(?:\/\d+)?|reviews\/products\/\d+|promotions\/(?:banners|vouchers\/available)|loyalty\/policy|reports\/public\/highlights)(?:\?|$)/.test(path);
   try {
     const result = await send<T>(path, options);
     if (revision !== state.revision && path !== "/api/auth/session" && !publicRead) throw new DOMException("Session changed", "AbortError");
     return result;
   } catch (error) {
-    if (!isSessionExpired(error, path === "/api/auth/session")
+    if (typeof window === "undefined"
+        || !isSessionExpired(error, path === "/api/auth/session")
         || (path.startsWith("/api/auth/") && path !== "/api/auth/session" && !authenticatedAuthRoute)) throw error;
     await refreshSession();
     if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -188,6 +199,12 @@ export async function endSession(path = "/api/auth/logout", body?: unknown) {
     try {
       return await send<{ message?: string }>(path, { method: "POST", body: JSON.stringify(body) });
     } finally {
+      if (typeof window !== "undefined") {
+        try {
+          localStorage.removeItem("clucky_guest_session_id");
+          sessionStorage.removeItem("clucky:checkout-draft:v1");
+        } catch {}
+      }
       // A failed logout request must never leave the previous account visible.
       publish(null, true);
     }

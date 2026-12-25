@@ -22,6 +22,14 @@ import java.util.UUID;
 public class AuthService {
     public static final String STATUS_ACTIVE = "ACTIVE";
     public static final String STATUS_LOCKED = "LOCKED";
+    private static final String DUMMY_BCRYPT_HASH =
+            new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder(10)
+                    .encode("clucky-dummy-timing-guard-not-a-real-password");
+    private static final org.springframework.data.redis.core.script.DefaultRedisScript<Long> LOGIN_RATE_LIMIT =
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                    "local count = redis.call('INCR', KEYS[1]); "
+                            + "if count == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end; return count",
+                    Long.class);
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -35,6 +43,8 @@ public class AuthService {
     private LegalDocumentService legalDocuments;
     @org.springframework.beans.factory.annotation.Autowired
     private AuthSessionService authSessions;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.data.redis.core.StringRedisTemplate redis;
 
     @org.springframework.beans.factory.annotation.Autowired
     public AuthService(
@@ -144,6 +154,11 @@ public class AuthService {
 
     @Transactional
     public AuthResult verifyOtp(VerifyOtpRequest request) {
+        return verifyOtp(request, null, null);
+    }
+
+    @Transactional
+    public AuthResult verifyOtp(VerifyOtpRequest request, String userAgent, String ipAddress) {
         if (request.phone() != null && !request.phone().isBlank()) {
             String phone = PhoneNumbers.normalize(request.phone());
             User user = phoneUser(phone, true).orElseThrow(() -> new ApiException(ErrorCode.INVALID_OTP));
@@ -158,7 +173,7 @@ public class AuthService {
             user.setPhoneBindingVersion(user.getPhoneBindingVersion() + 1);
             userRepository.saveAndFlush(user);
             challenges.recordPhoneVerified(user);
-            return issueSession(user);
+            return issueSession(user, userAgent, ipAddress);
         }
         // Legacy email-only accounts may finish registration using their existing email OTP.
         if (request.email() == null || request.email().isBlank()) {
@@ -185,7 +200,7 @@ public class AuthService {
         user.setEmailVerified(true);
         userRepository.save(user);
 
-        return issueSession(user);
+        return issueSession(user, userAgent, ipAddress);
     }
 
     @Transactional
@@ -201,13 +216,26 @@ public class AuthService {
     @Transactional
     public AuthResult login(LoginRequest request, String userAgent, String ipAddress) {
         String identifier = request.email() == null ? null : request.email().trim();
+        String normalizedIdentifier = identifier == null ? "" : identifier.toLowerCase(Locale.ROOT);
         boolean phoneLogin = identifier != null && (identifier.startsWith("+") || identifier.matches("0[0-9]{9}"));
-        User user = (phoneLogin
-                ? phoneUser(PhoneNumbers.normalize(identifier), true)
-                : userRepository.findByLogin(normalizeEmail(identifier)))
-                .orElseThrow(() -> new ApiException(ErrorCode.INVALID_CREDENTIALS));
+        if (phoneLogin) {
+            normalizedIdentifier = PhoneNumbers.normalize(identifier);
+        } else {
+            normalizedIdentifier = normalizeEmail(identifier);
+        }
+        String idRateLimitKey = enforceLoginRateLimit(normalizedIdentifier, ipAddress);
 
-        if (user.getPasswordHash() == null || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+        User user = (phoneLogin
+                ? phoneUser(normalizedIdentifier, true)
+                : userRepository.findByLogin(normalizedIdentifier))
+                .orElse(null);
+
+        if (user == null || user.getPasswordHash() == null) {
+            passwordEncoder.matches(request.password() == null ? "" : request.password(), DUMMY_BCRYPT_HASH);
+            throw new ApiException(ErrorCode.INVALID_CREDENTIALS);
+        }
+
+        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
             throw new ApiException(ErrorCode.INVALID_CREDENTIALS);
         }
 
@@ -235,7 +263,46 @@ public class AuthService {
             throw new ApiException(ErrorCode.EMAIL_NOT_VERIFIED);
         }
 
+        if (redis != null && idRateLimitKey != null) {
+            try {
+                redis.delete(idRateLimitKey);
+            } catch (RuntimeException ignored) { }
+        }
         return issueSession(user, userAgent, ipAddress);
+    }
+
+    private String enforceLoginRateLimit(String normalizedIdentifier, String ipAddress) {
+        if (redis == null) {
+            return null;
+        }
+        String normalizedIp = (ipAddress != null && !ipAddress.isBlank() && ipAddress.trim().length() <= 64)
+                ? ipAddress.trim() : null;
+        String idHash = RefreshTokenService.hash(normalizedIdentifier == null ? "" : normalizedIdentifier);
+        String idKey = "rate-limit:login:id:" + idHash;
+        try {
+            if (normalizedIp != null) {
+                String ipKey = "rate-limit:login:ip:" + normalizedIp;
+                Long ipCount = redis.execute(LOGIN_RATE_LIMIT, java.util.List.of(ipKey), "60000");
+                if (ipCount == null) {
+                    throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
+                }
+                if (ipCount > 30) {
+                    throw new ApiException(ErrorCode.TOO_MANY_REQUESTS);
+                }
+            }
+            Long idCount = redis.execute(LOGIN_RATE_LIMIT, java.util.List.of(idKey), "300000");
+            if (idCount == null) {
+                throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
+            }
+            if (idCount > 10) {
+                throw new ApiException(ErrorCode.TOO_MANY_REQUESTS);
+            }
+            return idKey;
+        } catch (ApiException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
     }
 
     @Transactional

@@ -4,6 +4,7 @@ import com.clucky.promotionloyaltyservice.model.VoucherScope;
 import com.clucky.promotionloyaltyservice.model.VoucherApplicability;
 import com.clucky.promotionloyaltyservice.model.VoucherStatus;
 import com.clucky.promotionloyaltyservice.model.VoucherType;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.validation.constraints.*;
 
 import java.math.BigDecimal;
@@ -26,10 +27,12 @@ public class VoucherRequest {
     private VoucherApplicability applicability = VoucherApplicability.ALL;
     private Set<@Positive Long> storeIds = Set.of();
 
-    @Size(max = 255, message = "Tiêu đề tối đa 255 ký tự")
-    private String title;
+    @ValidLocalizedText(required = false, max = 255, message = "Title must be at most 255 characters")
+    private LocalizedText title;
+    private LocalizedText titleI18n;
 
-    private String description;
+    private LocalizedText description;
+    private LocalizedText descriptionI18n;
 
     @NotNull(message = "Loại voucher (PERCENT hoặc AMOUNT) không được để trống")
     private VoucherType type;
@@ -63,6 +66,16 @@ public class VoucherRequest {
 
     private VoucherStatus status = VoucherStatus.ACTIVE;
 
+    private Boolean printable = Boolean.FALSE;
+
+    @DecimalMin(value = "0.01", message = "Tỷ lệ in tối đa phải lớn hơn 0")
+    @DecimalMax(value = "1.0000", message = "Tỷ lệ in tối đa không được vượt quá 100%")
+    @Digits(integer = 1, fraction = 4)
+    private BigDecimal maxPrintRatio;
+
+    @Min(value = 1, message = "Giới hạn in mỗi chi nhánh tối thiểu là 1")
+    private Integer maxPrintPerStore;
+
     public VoucherRequest() {
     }
 
@@ -79,20 +92,38 @@ public class VoucherRequest {
         this.code = code;
     }
 
-    public String getTitle() {
-        return title;
+    public LocalizedText getTitle() {
+        return title != null ? title : titleI18n;
     }
 
-    public void setTitle(String title) {
+    public void setTitle(LocalizedText title) {
         this.title = title;
     }
 
-    public String getDescription() {
-        return description;
+    public LocalizedText getTitleI18n() {
+        return titleI18n;
     }
 
-    public void setDescription(String description) {
+    public void setTitleI18n(LocalizedText titleI18n) {
+        this.titleI18n = titleI18n;
+        if (this.title == null) this.title = titleI18n;
+    }
+
+    public LocalizedText getDescription() {
+        return description != null ? description : descriptionI18n;
+    }
+
+    public void setDescription(LocalizedText description) {
         this.description = description;
+    }
+
+    public LocalizedText getDescriptionI18n() {
+        return descriptionI18n;
+    }
+
+    public void setDescriptionI18n(LocalizedText descriptionI18n) {
+        this.descriptionI18n = descriptionI18n;
+        if (this.description == null) this.description = descriptionI18n;
     }
 
     public VoucherType getType() {
@@ -173,6 +204,30 @@ public class VoucherRequest {
 
     public void setStatus(VoucherStatus status) {
         this.status = status;
+    }
+
+    public Boolean getPrintable() {
+        return printable;
+    }
+
+    public void setPrintable(Boolean printable) {
+        this.printable = printable;
+    }
+
+    public BigDecimal getMaxPrintRatio() {
+        return maxPrintRatio;
+    }
+
+    public void setMaxPrintRatio(BigDecimal maxPrintRatio) {
+        this.maxPrintRatio = maxPrintRatio;
+    }
+
+    public Integer getMaxPrintPerStore() {
+        return maxPrintPerStore;
+    }
+
+    public void setMaxPrintPerStore(Integer maxPrintPerStore) {
+        this.maxPrintPerStore = maxPrintPerStore;
     }
 }
 

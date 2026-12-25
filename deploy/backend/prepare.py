@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 class BackendEnvironmentError(ValueError):
@@ -18,6 +18,15 @@ def validate_environment(raw):
         raise BackendEnvironmentError("BACKEND_ENV_JSON must contain valid JSON") from None
     allowed = {
         "POSTGRES_USER", "POSTGRES_PASSWORD", "DB_NAME", "JWT_SECRET", "JWT_ISSUER", "JWT_AUDIENCE",
+        "REDIS_PASSWORD",
+        "CLUCKY_VOUCHER_HMAC_KEY", "CLUCKY_VOUCHER_ENC_KEY",
+        "INTERNAL_HMAC_SECRET", "INTERNAL_HMAC_SECRET_PREVIOUS",
+        "OTP_HMAC_SECRET", "OTP_HMAC_SECRET_PREVIOUS",
+        "LOYALTY_CONTACT_HMAC_KEY", "LOYALTY_CONTACT_HMAC_KEY_PREVIOUS",
+        "EMAIL_ENC_KEY", "EMAIL_ENC_KEY_PREVIOUS",
+        "TRUSTED_PROXY_CIDRS",
+        "CONFIG_SERVER_USERNAME", "CONFIG_SERVER_PASSWORD",
+        "EUREKA_USERNAME", "EUREKA_PASSWORD",
         "FRONTEND_CUSTOMER_URL", "FRONTEND_ADMIN_URL", "AUTH_COOKIE_SECURE",
         "SEPAY_API_KEY", "SEPAY_POS_ENABLED", "CLOUDINARY_ENABLED", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY",
         "CLOUDINARY_API_SECRET", "MAIL_SENDER_ENABLED", "MAIL_SENDER_USERNAME", "MAIL_SENDER_APP_PASSWORD",
@@ -25,6 +34,7 @@ def validate_environment(raw):
         "SHIPPING_MOCK_ENABLED",
         "BRIDGE_API_KEY",
         "NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN", "VITE_MAPBOX_ACCESS_TOKEN",
+        "LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL", "EMBEDDING_MODEL", "LLM_BASE_URL",
     }
     if not isinstance(values, dict):
         raise BackendEnvironmentError("BACKEND_ENV_JSON must be a JSON object")
@@ -37,12 +47,38 @@ def validate_environment(raw):
     for key, value in values.items():
         if not isinstance(value, str) or "'" in value or any(ord(char) < 32 for char in value):
             raise BackendEnvironmentError(f"{key} must be a string without control characters or single quotes")
-    for key, minimum in (("JWT_SECRET", 32), ("POSTGRES_PASSWORD", 16)):
+    placeholder_markers = ("change-me", "replace-", "example", "placeholder", "clucky-dev-secret")
+    for key, minimum in (("JWT_SECRET", 32), ("POSTGRES_PASSWORD", 16), ("REDIS_PASSWORD", 16)):
         value = values.get(key, "")
         if len(value.encode()) < minimum:
             raise BackendEnvironmentError(f"{key} is required and must contain at least {minimum} UTF-8 bytes")
-        if any(marker in value.lower() for marker in ("change-me", "replace-", "example", "placeholder", "clucky-dev-secret")):
+        if any(marker in value.lower() for marker in placeholder_markers):
             raise BackendEnvironmentError(f"{key} must not contain placeholder text")
+    for key in (
+        "CLUCKY_VOUCHER_HMAC_KEY", "CLUCKY_VOUCHER_ENC_KEY",
+        "INTERNAL_HMAC_SECRET", "INTERNAL_HMAC_SECRET_PREVIOUS",
+        "OTP_HMAC_SECRET", "OTP_HMAC_SECRET_PREVIOUS",
+        "LOYALTY_CONTACT_HMAC_KEY", "LOYALTY_CONTACT_HMAC_KEY_PREVIOUS",
+        "EMAIL_ENC_KEY", "EMAIL_ENC_KEY_PREVIOUS",
+    ):
+        value = values.get(key, "")
+        if value:
+            if len(value.encode()) < 32:
+                raise BackendEnvironmentError(f"{key} must contain at least 32 UTF-8 bytes when set")
+            if any(marker in value.lower() for marker in placeholder_markers):
+                raise BackendEnvironmentError(f"{key} must not contain placeholder text")
+    for prefix in ("CONFIG_SERVER", "EUREKA"):
+        user_key, pass_key = f"{prefix}_USERNAME", f"{prefix}_PASSWORD"
+        user_val, pass_val = values.get(user_key, ""), values.get(pass_key, "")
+        if bool(user_val) != bool(pass_val):
+            raise BackendEnvironmentError(f"{user_key} and {pass_key} must both be set when enabling control-plane auth")
+        if user_val and pass_val:
+            if any(char in user_val for char in (":", "/", "@")) or any(char.isspace() for char in user_val):
+                raise BackendEnvironmentError(f"{user_key} must not contain whitespace, ':', '/', or '@'")
+            if len(pass_val.encode()) < 16:
+                raise BackendEnvironmentError(f"{pass_key} must contain at least 16 UTF-8 bytes when set")
+            if any(marker in pass_val.lower() for marker in placeholder_markers):
+                raise BackendEnvironmentError(f"{pass_key} must not contain placeholder text")
     for key, port in (("FRONTEND_CUSTOMER_URL", ""), ("FRONTEND_ADMIN_URL", ":8081")):
         if not values.get(key):
             host = os.environ.get("VPS_HOST", "")
@@ -64,7 +100,7 @@ def validate_environment(raw):
         values.setdefault(key, default)
         if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", values[key]):
             raise BackendEnvironmentError(f"{key} must match [a-z_][a-z0-9_]{{0,62}}")
-    values.setdefault("SHIPPING_MOCK_ENABLED", "true")
+    values.setdefault("SHIPPING_MOCK_ENABLED", "false")
     for flag, required in (("CLOUDINARY_ENABLED", ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET")),
                            ("MAIL_SENDER_ENABLED", ("MAIL_SENDER_USERNAME", "MAIL_SENDER_APP_PASSWORD"))):
         if values.get(flag, "false") not in ("true", "false"):
@@ -107,6 +143,10 @@ def prepare(root, release, raw):
     if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
         raise ValueError("Invalid Firebase project")
     values.update(IMAGE_TAG=release, VPS_WORKDIR=str(root), FIREBASE_PROJECT_ID=project)
+    if values.get("EUREKA_USERNAME") and values.get("EUREKA_PASSWORD"):
+        eureka_user = quote(values["EUREKA_USERNAME"], safe="")
+        eureka_pass = quote(values["EUREKA_PASSWORD"], safe="")
+        values["EUREKA_URL"] = f"http://{eureka_user}:{eureka_pass}@discovery-server:8761/eureka/"
     values["FIREBASE_CREDENTIAL_REVISION"] = hashlib.sha256(firebase.read_bytes()).hexdigest()
     directory = root / "backend" / "incoming" / release
     if any(path.is_symlink() for path in (directory, *directory.parents)):

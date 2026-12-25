@@ -3,7 +3,8 @@ import { notify } from "@/components/feedback";
 import { useTranslations } from "next-intl";
 import { useLocaleTools } from "@/lib/i18n/hooks";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { getErrorMessage } from "@/lib/api";
 import Link from "@/components/ui-loader/navigation-link";
 import { useNavigationRouter as useRouter } from "@/components/ui-loader/use-navigation-router";
 import { useOrder } from "@/components/order/order-provider";
@@ -23,6 +24,7 @@ import {
 import { OrderStatusChip } from "@/components/order";
 import { FoodImage } from "@/components/order/food-image";
 import { displayOrderTime } from "@/lib/order-demo";
+import { matchesBilingualSearch, pickLocalized } from "@/lib/bilingual";
 import styles from "./orders.module.css";
 
 type FilterTab = "ALL" | "ACTIVE" | "COMPLETED" | "CANCELLED" | "DELIVERY_FAILED";
@@ -106,14 +108,14 @@ export default function OrdersHistoryPage() {
   // Base filters (Search + Date + Payment Method) applied before status tab counts
   const baseFilteredOrders = orders.filter((order) => {
     if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      const matchCode = (order.orderCode || "").toLowerCase().includes(q);
-      const matchStore = (order.storeName || "").toLowerCase().includes(q);
-      const matchAddress = (order.storeAddress || "").toLowerCase().includes(q);
-      const matchItems = (order.items || []).some((it) =>
-        (it.itemName || "").toLowerCase().includes(q)
+      const matched = matchesBilingualSearch(
+        searchQuery,
+        order.orderCode,
+        order.storeName,
+        order.storeAddress,
+        ...(order.items || []).flatMap((it) => [it.itemNameI18n, it.itemName]),
       );
-      if (!matchCode && !matchStore && !matchAddress && !matchItems) return false;
+      if (!matched) return false;
     }
 
     if (selectedDate) {
@@ -163,12 +165,22 @@ export default function OrdersHistoryPage() {
       return sortBy === "OLDEST" ? timeA - timeB : timeB - timeA;
     });
 
+  const reorderLockRef = useRef(false);
+  const [reorderingId, setReorderingId] = useState<string | null>(null);
   const handleReorder = async (order: Order) => {
+    if (reorderLockRef.current) return;
+    reorderLockRef.current = true;
+    setReorderingId(order.id);
     try {
       await reorder(order);
       notify.success(t("business.orders.itemsFromOrderHaveBeenAddedToYourCart", { value1: order.orderCode }));
       router.push(`/checkout?storeId=${encodeURIComponent(order.storeId)}`);
-    } catch {}
+    } catch (err) {
+      notify.error(getErrorMessage(err));
+    } finally {
+      reorderLockRef.current = false;
+      setReorderingId(null);
+    }
   };
 
   return (
@@ -417,7 +429,7 @@ export default function OrdersHistoryPage() {
                         <FoodImage
                           key={item.id}
                           src={item.image}
-                          alt={item.itemName}
+                          alt={pickLocalized(item.itemNameI18n, item.itemName, locale)}
                         />
                       ))}
                     </div>
@@ -426,7 +438,7 @@ export default function OrdersHistoryPage() {
                     </span>
                     <span className={styles.itemsSummary}>
                       {order.items
-                        .map((i) => `${i.itemName} (x${i.quantity})`)
+                        .map((i) => `${pickLocalized(i.itemNameI18n, i.itemName, locale)} (x${i.quantity})`)
                         .join(", ")}
                     </span>
                   </div>
@@ -454,6 +466,7 @@ export default function OrdersHistoryPage() {
                 <div className={styles.cardActions}>
                   <button
                     type="button"
+                    disabled={reorderingId === order.id}
                     onClick={() => handleReorder(order)}
                     className={styles.reorderBtn}
                   >

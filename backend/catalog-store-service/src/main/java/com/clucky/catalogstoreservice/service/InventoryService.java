@@ -1,6 +1,8 @@
 package com.clucky.catalogstoreservice.service;
 
+import com.clucky.catalogstoreservice.config.LocaleResolverHelper;
 import com.clucky.catalogstoreservice.dto.InventoryDto;
+import com.clucky.catalogstoreservice.dto.LocalizedText;
 import com.clucky.catalogstoreservice.entity.LowStockEpisode;
 import com.clucky.catalogstoreservice.entity.Product;
 import com.clucky.catalogstoreservice.entity.Store;
@@ -19,10 +21,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -63,15 +67,91 @@ public class InventoryService {
 
     @Transactional(readOnly = true)
     public List<InventoryDto.InventoryResponse> getStoreInventory(Long storeId) {
+        return getStoreInventory(storeId, LocaleResolverHelper.currentRequestLang());
+    }
+
+    @Transactional(readOnly = true)
+    public List<InventoryDto.InventoryResponse> getStoreInventory(Long storeId, String lang) {
         Store store = storeRepository.findById(storeId)
-                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy chi nhánh với mã: " + storeId));
+                .orElseThrow(() -> new ResourceNotFoundException("Store not found: " + storeId));
 
         List<StoreInventory> inventoryList = storeInventoryRepository.findByStoreIdWithProductAndCategory(storeId);
+        Map<Long, StoreProduct> availabilityByProduct = storeProductRepository.findByStoreId(storeId).stream()
+                .collect(Collectors.toMap(sp -> sp.getProduct().getId(), sp -> sp, (first, second) -> first));
         int storeThreshold = store.getLowStockThreshold();
 
         return inventoryList.stream()
-                .map(inv -> toResponse(inv, storeId, storeThreshold))
+                .map(inv -> toResponse(inv, storeId, storeThreshold, Optional.ofNullable(availabilityByProduct.get(inv.getProduct().getId())), lang))
                 .collect(Collectors.toList());
+    }
+
+    @Transactional(readOnly = true)
+    public InventoryDto.InventoryAlertSummaryResponse getInventoryAlerts(Long effectiveStoreId, String lang) {
+        List<StoreInventory> records = storeInventoryRepository.findAllWithStoreAndProduct(effectiveStoreId);
+        List<StoreProduct> storeProducts = effectiveStoreId != null
+                ? storeProductRepository.findByStoreId(effectiveStoreId)
+                : storeProductRepository.findAll();
+
+        Map<String, StoreProduct> spMap = storeProducts.stream()
+                .collect(Collectors.toMap(
+                        sp -> sp.getStore().getId() + ":" + sp.getProduct().getId(),
+                        sp -> sp,
+                        (a, b) -> a
+                ));
+
+        long lowStockCount = 0;
+        long outOfStockCount = 0;
+        List<InventoryDto.InventoryAlertItem> alertItems = new java.util.ArrayList<>();
+
+        for (StoreInventory inv : records) {
+            Store store = inv.getStore();
+            if (store.getStatus() != null && "INACTIVE".equalsIgnoreCase(store.getStatus().name())) {
+                continue;
+            }
+            Product product = inv.getProduct();
+            StoreProduct sp = spMap.get(store.getId() + ":" + product.getId());
+            if (sp != null && Boolean.FALSE.equals(sp.getIsAvailable())) {
+                continue;
+            }
+            int qty = inv.getQuantityAvailable() != null ? inv.getQuantityAvailable() : 0;
+            int threshold = store.getLowStockThreshold();
+            boolean soldOut = qty <= 0 || (sp != null && Boolean.TRUE.equals(sp.getIsSoldOut()));
+            boolean lowStock = !soldOut && qty <= threshold;
+
+            if (soldOut) {
+                outOfStockCount++;
+            } else if (lowStock) {
+                lowStockCount++;
+            } else {
+                continue;
+            }
+
+            LocalizedText storeNameI18n = store.getName();
+            LocalizedText productNameI18n = product.getName();
+            alertItems.add(new InventoryDto.InventoryAlertItem(
+                    store.getId(),
+                    storeNameI18n != null ? storeNameI18n.resolve(lang) : "",
+                    storeNameI18n,
+                    product.getId(),
+                    productNameI18n != null ? productNameI18n.resolve(lang) : "",
+                    productNameI18n,
+                    qty,
+                    threshold,
+                    soldOut
+            ));
+        }
+
+        alertItems.sort(java.util.Comparator
+                .comparing((InventoryDto.InventoryAlertItem item) -> Boolean.TRUE.equals(item.isSoldOut()) ? 0 : 1)
+                .thenComparingInt(item -> item.quantityAvailable() != null ? item.quantityAvailable() : 0)
+                .thenComparing(item -> item.storeId() != null ? item.storeId() : 0L)
+                .thenComparing(item -> item.productId() != null ? item.productId() : 0L));
+
+        List<InventoryDto.InventoryAlertItem> topAlerts = alertItems.size() > 8
+                ? alertItems.subList(0, 8)
+                : alertItems;
+
+        return new InventoryDto.InventoryAlertSummaryResponse(lowStockCount, outOfStockCount, topAlerts);
     }
 
     public InventoryDto.InventoryResponse updateInventory(
@@ -112,6 +192,8 @@ public class InventoryService {
                 sp.setIsSoldOut(true);
             } else if (request.getIsSoldOut() != null) {
                 sp.setIsSoldOut(request.getIsSoldOut());
+            } else if (oldQuantity <= 0) {
+                sp.setIsSoldOut(false);
             }
             storeProductRepository.saveAndFlush(sp);
         });
@@ -135,7 +217,7 @@ public class InventoryService {
         storeInventoryRepository.saveAndFlush(inventory);
         storeProductRepository.findByStoreIdAndProductId(storeId, productId).ifPresent(product -> {
             if (quantity == 0) product.setIsSoldOut(true);
-            else if (previous == 0) product.setIsSoldOut(false);
+            else if (previous <= 0 && quantity > 0) product.setIsSoldOut(false);
             storeProductRepository.saveAndFlush(product);
         });
         evaluateStockEpisode(storeId, inventory.getProduct(), previous, quantity, inventory.getStore().getLowStockThreshold());
@@ -149,6 +231,12 @@ public class InventoryService {
         StoreInventory inventory = storeInventoryRepository.lockByStoreAndProduct(storeId, productId)
                 .orElseThrow(() -> new ApiException(ErrorCode.INSUFFICIENT_INVENTORY, "Món ăn không tồn tại trong kho"));
 
+        StoreProduct sp = storeProductRepository.findByStoreIdAndProductId(storeId, productId).orElse(null);
+        if (sp == null || !Boolean.TRUE.equals(sp.getIsAvailable()) || Boolean.TRUE.equals(sp.getIsSoldOut())) {
+            throw new ApiException(ErrorCode.PRODUCT_OUT_OF_STOCK, "Món ăn đã tạm hết hoặc ngừng bán tại chi nhánh");
+        }
+
+        // Pessimistic row lock serializes concurrent reservations; enforce optimistic version whenever supplied.
         if (expectedVersion != null && !expectedVersion.equals(inventory.getVersion())) {
             LOG.warn("event=inventory_version_conflict storeId={} productId={} currentVer={} expectedVer={}",
                     storeId, productId, inventory.getVersion(), expectedVersion);
@@ -182,8 +270,7 @@ public class InventoryService {
             throw new ApiException(ErrorCode.INVALID_THRESHOLD);
         }
 
-        if (com.clucky.catalogstoreservice.config.CurrentActor.require().role() == com.clucky.catalogstoreservice.dto.Role.ADMIN || expectedVersion != null)
-            events.expect("stores", storeId, expectedVersion);
+        events.expect("stores", storeId, expectedVersion);
         Store store = storeRepository.findById(storeId)
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy chi nhánh: " + storeId));
 
@@ -198,11 +285,13 @@ public class InventoryService {
 
         // Re-evaluate affected products in store inventory
         List<StoreInventory> inventories = storeInventoryRepository.findByStoreIdWithProductAndCategory(storeId);
+        Map<Long, LowStockEpisode> openEpisodesByProductId = lowStockEpisodeRepository
+                .findByStoreIdAndStatus(storeId, "OPEN").stream()
+                .collect(Collectors.toMap(LowStockEpisode::getProductId, ep -> ep, (first, second) -> first));
         for (StoreInventory item : inventories) {
             Product p = item.getProduct();
             int qty = item.getQuantityAvailable() != null ? item.getQuantityAvailable() : 0;
-            Optional<LowStockEpisode> openEpisode = lowStockEpisodeRepository
-                    .findByStoreIdAndProductIdAndStatus(storeId, p.getId(), "OPEN");
+            Optional<LowStockEpisode> openEpisode = Optional.ofNullable(openEpisodesByProductId.get(p.getId()));
 
             if (qty <= newThreshold) {
                 if (openEpisode.isEmpty()) {
@@ -251,7 +340,7 @@ public class InventoryService {
                 });
 
         checkAdminVersion(sp.getVersion(), request.getExpectedVersion());
-        Optional<StoreInventory> invOpt = storeInventoryRepository.findByStoreIdAndProductId(storeId, productId);
+        Optional<StoreInventory> invOpt = storeInventoryRepository.lockByStoreAndProduct(storeId, productId);
         int currentQty = invOpt.map(StoreInventory::getQuantityAvailable).orElse(0);
 
         // Rule: Quantity <= 0 cannot be sold
@@ -269,6 +358,9 @@ public class InventoryService {
                 throw new ApiException(ErrorCode.PRODUCT_OUT_OF_STOCK);
             }
             sp.setIsSoldOut(request.getIsSoldOut());
+        }
+        if (Boolean.TRUE.equals(request.getClearStorePrice()) && request.getStorePrice() != null) {
+            throw new ApiException(ErrorCode.VALIDATION_ERROR);
         }
         if (Boolean.TRUE.equals(request.getClearStorePrice())) {
             sp.setStorePrice(null);
@@ -337,22 +429,42 @@ public class InventoryService {
     }
 
     private InventoryDto.InventoryResponse toResponse(StoreInventory inv, Long storeId, int storeThreshold) {
+        return toResponse(
+                inv,
+                storeId,
+                storeThreshold,
+                storeProductRepository.findByStoreIdAndProductId(storeId, inv.getProduct().getId()),
+                LocaleResolverHelper.currentRequestLang()
+        );
+    }
+
+    private InventoryDto.InventoryResponse toResponse(
+            StoreInventory inv,
+            Long storeId,
+            int storeThreshold,
+            Optional<StoreProduct> availability,
+            String lang
+    ) {
         Product p = inv.getProduct();
-        Optional<StoreProduct> availability = storeProductRepository.findByStoreIdAndProductId(storeId, p.getId());
         boolean isSoldOut = (inv.getQuantityAvailable() != null && inv.getQuantityAvailable() <= 0)
                 || availability
                         .map(StoreProduct::getIsSoldOut)
                         .orElse(false);
 
+        boolean isEn = "en".equalsIgnoreCase(lang);
         String updatedByName = inv.getUpdatedBy() != null
-                ? "Tài khoản #" + inv.getUpdatedBy()
-                : "Hệ thống";
+                ? (isEn ? "Account #" : "Tài khoản #") + inv.getUpdatedBy()
+                : (isEn ? "System" : "Hệ thống");
+
+        BigDecimal basePrice = p.getBasePrice();
+        BigDecimal storePrice = availability.map(StoreProduct::getStorePrice).orElse(null);
+        BigDecimal effectivePrice = storePrice != null ? storePrice : basePrice;
 
         var response = new InventoryDto.InventoryResponse(
                 storeId,
                 p.getId(),
-                p.getName(),
-                p.getCategory() != null ? p.getCategory().getName() : "Khác",
+                p.resolveName(lang),
+                p.getCategory() != null ? p.getCategory().resolveName(lang) : (isEn ? "Other" : "Khác"),
                 p.getImageUrl(),
                 inv.getQuantityAvailable(),
                 storeThreshold,
@@ -360,14 +472,17 @@ public class InventoryService {
                 inv.getUpdatedAt() != null ? inv.getUpdatedAt().format(DATE_FORMAT) : "",
                 updatedByName
         );
+        response.setProductNameI18n(p.getName());
+        response.setCategoryNameI18n(p.getCategory() != null ? p.getCategory().getName() : null);
+        response.setBasePrice(basePrice);
+        response.setStorePrice(storePrice);
+        response.setEffectivePrice(effectivePrice);
         response.setVersion(inv.getVersion());
         response.setAvailabilityVersion(availability.map(StoreProduct::getVersion).orElse(0L));
         return response;
     }
 
     static void checkAdminVersion(Long version, Long expectedVersion) {
-        if (com.clucky.catalogstoreservice.config.CurrentActor.require().role() != com.clucky.catalogstoreservice.dto.Role.ADMIN
-                && expectedVersion == null) return;
         if (expectedVersion == null || expectedVersion < 0)
             throw new ApiException(ErrorCode.VALIDATION_ERROR);
         if (!expectedVersion.equals(version)) throw new ApiException(ErrorCode.RESOURCE_CONFLICT);

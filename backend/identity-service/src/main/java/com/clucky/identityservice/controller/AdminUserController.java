@@ -36,9 +36,11 @@ public class AdminUserController {
     public List<AdminUserResponse> listUsers(
             @RequestParam(value = "role", required = false) Role role,
             @RequestParam(value = "storeId", required = false) @Positive Long storeId,
-            @RequestParam(value = "keyword", required = false) @Size(max = 255) String keyword
+            @RequestParam(value = "keyword", required = false) @Size(max = 255) String keyword,
+            @RequestParam(value = "page", defaultValue = "0") @Min(0) @Max(1000) int page,
+            @RequestParam(value = "size", defaultValue = "100") @Min(1) @Max(200) int size
     ) {
-        return service.listUsers(role, storeId, keyword);
+        return service.listUsers(role, storeId, keyword, page, size);
     }
 
     @PutMapping("/{id}/assign-store")
@@ -51,12 +53,14 @@ public class AdminUserController {
     }
 
     @PutMapping("/{id}/lock")
+    @PreAuthorize("hasRole('ADMIN')")
     public AdminUserResponse lock(@PathVariable("id") @Positive Long id,
             @Valid @RequestBody(required = false) StatusChange request) {
         return service.setLocked(id, true, request);
     }
 
     @PutMapping("/{id}/unlock")
+    @PreAuthorize("hasRole('ADMIN')")
     public AdminUserResponse unlock(@PathVariable("id") @Positive Long id,
             @Valid @RequestBody(required = false) StatusChange request) {
         return service.setLocked(id, false, request);

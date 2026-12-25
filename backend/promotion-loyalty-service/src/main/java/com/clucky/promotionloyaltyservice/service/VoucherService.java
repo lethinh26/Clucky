@@ -1,5 +1,6 @@
 package com.clucky.promotionloyaltyservice.service;
 
+import com.clucky.promotionloyaltyservice.dto.LocalizedText;
 import com.clucky.promotionloyaltyservice.dto.Role;
 import com.clucky.promotionloyaltyservice.dto.RejectVoucherRequest;
 import com.clucky.promotionloyaltyservice.dto.ValidateVoucherRequest;
@@ -35,9 +36,20 @@ import java.util.Objects;
 @Service
 public class VoucherService {
 
+    private static final org.springframework.data.redis.core.script.DefaultRedisScript<Long> VALIDATE_RATE_LIMIT_SCRIPT =
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                    "local c = redis.call('INCR', KEYS[1]); "
+                            + "if c == 1 or redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; "
+                            + "return c;",
+                    Long.class);
+
     private final VoucherRepository voucherRepository;
     private final VoucherAuditOutbox audit;
     private final VoucherStoreVerifier stores;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.data.redis.core.StringRedisTemplate redis;
 
     public VoucherService(VoucherRepository voucherRepository, VoucherAuditOutbox audit, VoucherStoreVerifier stores) {
         this.voucherRepository = voucherRepository;
@@ -50,62 +62,80 @@ public class VoucherService {
      */
     @Transactional(readOnly = true)
     public ValidateVoucherResponse validateVoucher(ValidateVoucherRequest request) {
+        return validateVoucher(request, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public ValidateVoucherResponse validateVoucher(ValidateVoucherRequest request, String lang) {
+        boolean isEn = "en".equalsIgnoreCase(lang);
+        limitPublicValidation();
         if (request == null || request.getCode() == null || request.getCode().trim().isEmpty()) {
-            return ValidateVoucherResponse.invalid(null, ErrorCode.VALIDATION_ERROR.name(), "Mã ưu đãi không được để trống.");
+            return ValidateVoucherResponse.invalid(null, ErrorCode.VALIDATION_ERROR.name(),
+                    isEn ? "Voucher code is required." : "Mã ưu đãi không được để trống.");
         }
 
         String cleanCode = request.getCode().trim().toUpperCase(Locale.ROOT);
         if (cleanCode.startsWith("CLUCKY:LOYALTY:"))
-            return ValidateVoucherResponse.invalid(null, ErrorCode.VOUCHER_NOT_FOUND.name(), "Không tìm thấy mã voucher.");
+            return ValidateVoucherResponse.invalid(null, ErrorCode.VOUCHER_NOT_FOUND.name(),
+                    isEn ? "Voucher code not found." : "Không tìm thấy mã voucher.");
         Optional<Voucher> optVoucher = voucherRepository.findByCodeIgnoreCase(cleanCode);
 
         if (optVoucher.isEmpty()) {
-            return ValidateVoucherResponse.invalid(null, ErrorCode.VOUCHER_NOT_FOUND.name(), "Không tìm thấy mã voucher.");
+            return ValidateVoucherResponse.invalid(null, ErrorCode.VOUCHER_NOT_FOUND.name(),
+                    isEn ? "Voucher code not found." : "Không tìm thấy mã voucher.");
         }
 
         Voucher voucher = optVoucher.get();
         Instant now = Instant.now();
 
-        // 1. Status Check
-        if (voucher.getStatus() == VoucherStatus.DISABLED) {
-            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_INACTIVE.name(), "Mã ưu đãi hiện đang tạm khóa.");
-        }
-        if (voucher.getStatus() == VoucherStatus.PENDING_APPROVAL) {
-            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_INACTIVE.name(), "Mã ưu đãi đang trong trạng thái chờ duyệt.");
-        }
-        if (voucher.getStatus() == VoucherStatus.REJECTED) {
-            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_INACTIVE.name(), "Mã ưu đãi đã bị từ chối phê duyệt.");
+        // 1. Status Check — do not leak internal approval states (PENDING_APPROVAL / REJECTED).
+        if (voucher.getStatus() == VoucherStatus.PENDING_APPROVAL || voucher.getStatus() == VoucherStatus.REJECTED) {
+            return ValidateVoucherResponse.invalid(null, ErrorCode.VOUCHER_NOT_FOUND.name(),
+                    isEn ? "Voucher code not found." : "Không tìm thấy mã voucher.");
         }
         if (voucher.getStatus() != VoucherStatus.ACTIVE) {
-            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_INACTIVE.name(), "Mã ưu đãi không ở trạng thái khả dụng.");
+            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_INACTIVE.name(),
+                    isEn ? "This voucher is not active." : "Mã ưu đãi không ở trạng thái khả dụng.");
         }
 
         // 2. Temporal Check
         if (now.isBefore(voucher.getStartAt())) {
-            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_NOT_STARTED.name(), "Mã ưu đãi chưa đến thời gian áp dụng.");
+            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_NOT_STARTED.name(),
+                    isEn ? "This voucher is not yet valid." : "Mã ưu đãi chưa đến thời gian áp dụng.");
         }
         if (now.isAfter(voucher.getEndAt())) {
-            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_EXPIRED.name(), "Mã ưu đãi đã hết hạn sử dụng.");
+            return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_EXPIRED.name(),
+                    isEn ? "This voucher has expired." : "Mã ưu đãi đã hết hạn sử dụng.");
         }
 
         // 3. Usage Limits
         if (voucher.getTotalLimit() != null && voucher.getTotalLimit() > 0) {
-            long used = (voucher.getUsedCount() != null ? voucher.getUsedCount() : 0L) + voucher.getReservedCount();
+            long used = (voucher.getUsedCount() != null ? voucher.getUsedCount() : 0L)
+                    + voucher.getReservedCount()
+                    + voucher.getPrintedUnredeemed();
             if (used >= voucher.getTotalLimit()) {
-                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_EXHAUSTED.name(), "Mã ưu đãi đã hết lượt sử dụng.");
+                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_EXHAUSTED.name(),
+                        isEn ? "This voucher has reached its usage limit." : "Mã ưu đãi đã hết lượt sử dụng.");
             }
         }
 
         // 4. Scope and Store validation
         if (voucher.getScope() == VoucherScope.STORE) {
             if (voucher.getStoreId() == null) {
-                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_SCOPE_MISMATCH.name(), "Cấu hình chi nhánh áp dụng của mã không hợp lệ.");
+                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_SCOPE_MISMATCH.name(),
+                        isEn ? "Invalid branch configuration for this voucher." : "Cấu hình chi nhánh áp dụng của mã không hợp lệ.");
             }
             if (request.getStoreId() == null) {
-                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_SCOPE_MISMATCH.name(), "Mã ưu đãi chỉ áp dụng cho chi nhánh #" + voucher.getStoreId() + ". Vui lòng chọn chi nhánh đặt hàng.");
+                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_SCOPE_MISMATCH.name(),
+                        isEn
+                            ? "This voucher applies only to branch #" + voucher.getStoreId() + ". Please select a branch."
+                            : "Mã ưu đãi chỉ áp dụng cho chi nhánh #" + voucher.getStoreId() + ". Vui lòng chọn chi nhánh đặt hàng.");
             }
             if (!voucher.getStoreId().equals(request.getStoreId())) {
-                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_SCOPE_MISMATCH.name(), "Mã ưu đãi chỉ áp dụng tại chi nhánh #" + voucher.getStoreId() + ", không áp dụng cho chi nhánh hiện tại.");
+                return ValidateVoucherResponse.invalid(cleanCode, ErrorCode.VOUCHER_SCOPE_MISMATCH.name(),
+                        isEn
+                            ? "This voucher applies only to branch #" + voucher.getStoreId() + ", not the selected branch."
+                            : "Mã ưu đãi chỉ áp dụng tại chi nhánh #" + voucher.getStoreId() + ", không áp dụng cho chi nhánh hiện tại.");
             }
         }
 
@@ -118,8 +148,11 @@ public class VoucherService {
             return ValidateVoucherResponse.invalid(
                 cleanCode,
                 ErrorCode.MIN_ORDER_NOT_MET.name(),
-                String.format("Đơn hàng chưa đạt mức tối thiểu %sđ (còn thiếu %sđ).",
-                    minOrder.toPlainString(), missing.toPlainString())
+                isEn
+                    ? String.format("Minimum order amount is %sđ (%sđ more needed).",
+                        minOrder.toPlainString(), missing.toPlainString())
+                    : String.format("Đơn hàng chưa đạt mức tối thiểu %sđ (còn thiếu %sđ).",
+                        minOrder.toPlainString(), missing.toPlainString())
             );
         }
 
@@ -143,8 +176,43 @@ public class VoucherService {
             calculatedDiscount = orderAmount;
         }
 
-        VoucherResponse voucherDto = VoucherResponse.fromEntity(voucher, now);
+        VoucherResponse voucherDto = VoucherResponse.fromPublicEntity(voucher, now, lang);
         return ValidateVoucherResponse.valid(calculatedDiscount, voucherDto);
+    }
+
+    private void limitPublicValidation() {
+        if (redis == null) {
+            return;
+        }
+        var authentication = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_INTERNAL_SERVICE".equals(a.getAuthority()))) {
+            return;
+        }
+        String subject = "anonymous";
+        if (authentication instanceof org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken token) {
+            subject = "u:" + token.getToken().getSubject();
+        } else if (org.springframework.web.context.request.RequestContextHolder.getRequestAttributes()
+                instanceof org.springframework.web.context.request.ServletRequestAttributes attrs) {
+            String remote = attrs.getRequest().getRemoteAddr();
+            if (remote != null && !remote.isBlank()) {
+                subject = "ip:" + remote;
+            }
+        }
+        try {
+            String key = "clucky:voucher:validate:" + subject;
+            Long count = redis.execute(VALIDATE_RATE_LIMIT_SCRIPT, List.of(key), "60");
+            if (count == null) {
+                throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
+            }
+            if (count > 30) {
+                throw new ApiException(ErrorCode.TOO_MANY_REQUESTS);
+            }
+        } catch (ApiException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
     }
 
     /**
@@ -152,12 +220,17 @@ public class VoucherService {
      */
     @Transactional(readOnly = true)
     public List<VoucherResponse> getAvailableVouchers(Long storeId) {
+        return getAvailableVouchers(storeId, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public List<VoucherResponse> getAvailableVouchers(Long storeId, String lang) {
         Instant now = Instant.now();
         List<Voucher> list = voucherRepository.findAvailableVouchers(now, storeId);
         return list.stream()
             .filter(v -> v.getCampaignKind() != VoucherCampaignKind.PERSONAL || storeId == null
                     || v.getApplicability() == VoucherApplicability.ALL || v.getStoreIds().contains(storeId))
-            .map(v -> VoucherResponse.fromPublicEntity(v, now))
+            .map(v -> VoucherResponse.fromPublicEntity(v, now, lang))
             .toList();
     }
 
@@ -166,13 +239,24 @@ public class VoucherService {
      */
     @Transactional(readOnly = true)
     public List<VoucherResponse> getVouchers(VoucherScope scope, Long storeId, VoucherStatus status, String keyword) {
+        return getVouchers(scope, storeId, status, keyword, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public List<VoucherResponse> getVouchers(VoucherScope scope, Long storeId, VoucherStatus status, String keyword, String lang) {
         Instant now = Instant.now();
-        List<Voucher> list = voucherRepository.findWithFilters(scope, null, status, keyword);
+        String cleanKeyword = (keyword == null || keyword.isBlank()) ? null : keyword.strip();
+        String needle = cleanKeyword != null ? LocalizedText.normalizeForSearch(cleanKeyword) : null;
+        List<Voucher> list = voucherRepository.findWithFilters(scope, null, status, null);
         return list.stream()
             .filter(v -> storeId == null || (v.getCampaignKind() == VoucherCampaignKind.PERSONAL
                     ? v.getApplicability() == VoucherApplicability.ALL || v.getStoreIds().contains(storeId)
                     : v.getScope() == VoucherScope.ALL || Objects.equals(v.getStoreId(), storeId)))
-            .map(v -> VoucherResponse.fromEntity(v, now))
+            .filter(v -> needle == null
+                    || (v.getCode() != null && LocalizedText.normalizeForSearch(v.getCode()).contains(needle))
+                    || (v.getTitle() != null && v.getTitle().matches(cleanKeyword))
+                    || (v.getDescription() != null && v.getDescription().matches(cleanKeyword)))
+            .map(v -> VoucherResponse.fromEntity(v, now, lang))
             .toList();
     }
 
@@ -181,9 +265,14 @@ public class VoucherService {
      */
     @Transactional(readOnly = true)
     public VoucherResponse getVoucherById(Long id) {
+        return getVoucherById(id, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public VoucherResponse getVoucherById(Long id, String lang) {
         Voucher v = voucherRepository.findById(id)
             .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy voucher với id: " + id));
-        return VoucherResponse.fromEntity(v);
+        return VoucherResponse.fromEntity(v, Instant.now(), lang);
     }
 
     /**
@@ -205,8 +294,11 @@ public class VoucherService {
             request.setStoreId(actorStoreId);
             request.setApplicability(VoucherApplicability.SELECTED);
             request.setStoreIds(Set.of(actorStoreId));
-            // By default, manager proposals require Admin approval
+            // By default, manager proposals require Admin approval and cannot enable printing
             request.setStatus(VoucherStatus.PENDING_APPROVAL);
+            request.setPrintable(false);
+            request.setMaxPrintRatio(new BigDecimal("0.5000"));
+            request.setMaxPrintPerStore(null);
         } else if (actorRole != null && !"ADMIN".equalsIgnoreCase(actorRole)) {
             throw new ApiException(ErrorCode.FORBIDDEN);
         }
@@ -262,6 +354,9 @@ public class VoucherService {
         request.setApplicability(VoucherApplicability.SELECTED);
         request.setStoreIds(Set.of(targetStoreId));
         request.setStatus(VoucherStatus.PENDING_APPROVAL);
+        request.setPrintable(false);
+        request.setMaxPrintRatio(new BigDecimal("0.5000"));
+        request.setMaxPrintPerStore(null);
 
         Instant now = Instant.now();
         if (request.getEndAt() != null && request.getEndAt().isBefore(now)) {
@@ -377,8 +472,23 @@ public class VoucherService {
                 || existing.getApplicability() != request.getApplicability() || !existing.getStoreIds().equals(request.getStoreIds())))
             throw new ConflictException("Reserved voucher terms cannot change until orders settle");
         if (request.getTotalLimit() != null && request.getTotalLimit() > 0
-                && request.getTotalLimit() < (long) existing.getUsedCount() + existing.getReservedCount())
+                && request.getTotalLimit() < (long) existing.getUsedCount() + existing.getReservedCount() + existing.getPrintedUnredeemed())
             throw new ConflictException("Quota is below committed voucher usage");
+        BigDecimal requestedRatio = request.getMaxPrintRatio() != null
+                ? request.getMaxPrintRatio().setScale(4, RoundingMode.HALF_UP)
+                : (existing.getMaxPrintRatio() != null ? existing.getMaxPrintRatio() : new BigDecimal("0.5000"));
+        if (existing.getPrintedCount() > 0) {
+            if (request.getTotalLimit() == null || request.getTotalLimit() <= 0) {
+                throw new ConflictException("Cannot remove usage limit when vouchers have already been printed");
+            }
+            int maxPrintable = BigDecimal.valueOf(request.getTotalLimit())
+                    .multiply(requestedRatio)
+                    .setScale(0, RoundingMode.FLOOR)
+                    .intValue();
+            if (maxPrintable < existing.getPrintedCount()) {
+                throw new ConflictException("New print limit is below already printed voucher count");
+            }
+        }
         if ("ADMIN".equalsIgnoreCase(actorRole)) {
             validateAdminStatus(request);
             if (existing.getStatus() == VoucherStatus.PENDING_APPROVAL || existing.getStatus() == VoucherStatus.REJECTED)
@@ -399,14 +509,25 @@ public class VoucherService {
             request.setApplicability(VoucherApplicability.SELECTED);
             request.setStoreIds(Set.of(actorStoreId));
             request.setStatus(VoucherStatus.PENDING_APPROVAL);
+            request.setPrintable(false);
+            request.setMaxPrintRatio(existing.getMaxPrintRatio() != null ? existing.getMaxPrintRatio() : new BigDecimal("0.5000"));
+            request.setMaxPrintPerStore(null);
             existing.setApprovedBy(null);
         }
 
+        Instant previousEndAt = existing.getEndAt();
         validateVoucherRequest(request, id);
         mapDtoToEntity(request, existing);
 
         Voucher saved = voucherRepository.save(existing);
         voucherRepository.flush();
+        if (jdbc != null && previousEndAt != null && saved.getEndAt() != null && saved.getEndAt().isAfter(previousEndAt)) {
+            java.sql.Timestamp newEnd = java.sql.Timestamp.from(saved.getEndAt());
+            jdbc.update("UPDATE promotion_service.customer_voucher_instances SET expires_at=? WHERE campaign_id=? AND state='ISSUED' AND expires_at < ?",
+                    newEnd, saved.getId(), newEnd);
+            jdbc.update("UPDATE promotion_service.printed_voucher_instances SET expires_at=?, version=version+1 WHERE campaign_id=? AND state='ISSUED' AND expires_at < ?",
+                    newEnd, saved.getId(), newEnd);
+        }
         audit.record(actorId, actorRole, saved.getStoreId(), "VOUCHER_UPDATED", "VOUCHER", saved.getId(), before, snapshot(saved));
         return VoucherResponse.fromEntity(saved);
     }
@@ -432,6 +553,7 @@ public class VoucherService {
         var before = snapshot(existing);
         if (existing.getCampaignKind() == VoucherCampaignKind.PERSONAL
                 || (existing.getUsedCount() != null && existing.getUsedCount() > 0)
+                || existing.getPrintedCount() > 0
                 || voucherRepository.hasReservations(id)) {
             existing.setStatus(VoucherStatus.DISABLED);
             voucherRepository.save(existing);
@@ -488,6 +610,21 @@ public class VoucherService {
         }
         if (existing != null && existing.getCampaignKind() == VoucherCampaignKind.LEGACY
                 && request.getScope() == VoucherScope.STORE) stores.requireExists(request.getStoreId());
+
+        if (Boolean.TRUE.equals(request.getPrintable())) {
+            if (request.getTotalLimit() == null || request.getTotalLimit() <= 0) {
+                throw new BadRequestException("Voucher cho phép in bắt buộc phải có tổng giới hạn lượt dùng (totalLimit > 0)");
+            }
+        }
+        if (request.getMaxPrintRatio() != null) {
+            if (request.getMaxPrintRatio().compareTo(BigDecimal.ZERO) <= 0
+                    || request.getMaxPrintRatio().compareTo(BigDecimal.ONE) > 0) {
+                throw new BadRequestException("Tỷ lệ in tối đa phải nằm trong khoảng (0, 1]");
+            }
+        }
+        if (request.getMaxPrintPerStore() != null && request.getMaxPrintPerStore() <= 0) {
+            throw new BadRequestException("Giới hạn in mỗi chi nhánh phải lớn hơn 0");
+        }
     }
 
     private boolean sameAmount(BigDecimal first, BigDecimal second) {
@@ -514,6 +651,11 @@ public class VoucherService {
         values.put("totalLimit", voucher.getTotalLimit());
         values.put("usedCount", voucher.getUsedCount());
         values.put("reservedCount", voucher.getReservedCount());
+        values.put("printable", voucher.isPrintable());
+        values.put("maxPrintRatio", voucher.getMaxPrintRatio());
+        values.put("maxPrintPerStore", voucher.getMaxPrintPerStore());
+        values.put("printedCount", voucher.getPrintedCount());
+        values.put("printedUnredeemed", voucher.getPrintedUnredeemed());
         values.put("startAt", voucher.getStartAt());
         values.put("endAt", voucher.getEndAt());
         values.put("scope", voucher.getScope());
@@ -551,6 +693,13 @@ public class VoucherService {
         entity.setMinOrderAmount(dto.getMinOrderAmount() != null ? dto.getMinOrderAmount() : BigDecimal.ZERO);
         entity.setMaxDiscount(dto.getMaxDiscount());
         entity.setTotalLimit(dto.getTotalLimit());
+        boolean printable = Boolean.TRUE.equals(dto.getPrintable());
+        entity.setPrintable(printable);
+        BigDecimal ratio = dto.getMaxPrintRatio() != null
+                ? dto.getMaxPrintRatio().setScale(4, RoundingMode.HALF_UP)
+                : (entity.getMaxPrintRatio() != null ? entity.getMaxPrintRatio() : new BigDecimal("0.5000"));
+        entity.setMaxPrintRatio(ratio);
+        entity.setMaxPrintPerStore(printable ? dto.getMaxPrintPerStore() : null);
         entity.setStartAt(dto.getStartAt());
         entity.setEndAt(dto.getEndAt());
         if (entity.getCampaignKind() == VoucherCampaignKind.LEGACY) {

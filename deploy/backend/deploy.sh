@@ -7,6 +7,7 @@ ROOT="$VPS_WORKDIR/backend"
 ACTION=${1:-}
 RELEASE_ID=${2:-}
 SERVICES=(config-server discovery-server identity-service catalog-store-service cart-order-service payment-service promotion-loyalty-service shipping-service notification-service review-report-service audit-service api-gateway)
+ALL_DEPLOY_SERVICES=("${SERVICES[@]}" ai-assistant-service)
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 valid_id() { [[ "$1" =~ ^[0-9a-f]{40}-[0-9]+-[0-9]+$ ]]; }
 [[ "$VPS_WORKDIR" =~ ^/([A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || fail 'Invalid VPS_WORKDIR.'
@@ -69,7 +70,7 @@ trap on_failure ERR
 compose config --quiet
 if [[ "$ACTION" == apply && -f "$ROOT/releases/$RELEASE_ID/images.json" ]]; then
   SECONDS=0
-  compose pull "${SERVICES[@]}"
+  compose pull "${ALL_DEPLOY_SERVICES[@]}"
   printf 'Backend image pull: %ss\n' "$SECONDS"
 fi
 SECONDS=0
@@ -81,12 +82,17 @@ compose exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_D
 mv "$backup.tmp" "$backup"
 compose up -d --no-deps --no-build --pull never --wait --wait-timeout 240 config-server
 compose up -d --no-deps --no-build --pull never --wait --wait-timeout 240 discovery-server
-compose up -d --no-deps --no-build --pull never --wait --wait-timeout 360 identity-service catalog-store-service cart-order-service payment-service promotion-loyalty-service shipping-service notification-service review-report-service audit-service
+compose up -d --no-deps --no-build --pull never --wait --wait-timeout 360 identity-service catalog-store-service cart-order-service payment-service promotion-loyalty-service shipping-service notification-service review-report-service audit-service ai-assistant-service
 compose up -d --no-deps --no-build --pull never --wait --wait-timeout 240 api-gateway
 
 registered=false
 for attempt in $(seq 1 60); do
-  if compose exec -T api-gateway curl --fail --silent --max-time 5 -H 'Accept: application/json' http://discovery-server:8761/eureka/apps |
+  if compose exec -T api-gateway sh -ec '
+    if [ -n "${EUREKA_PASSWORD:-}" ]; then
+      auth=$(printf "%s:%s" "$EUREKA_USERNAME" "$EUREKA_PASSWORD" | base64 -w 0)
+      printf "Authorization: Basic %s\n" "$auth"
+    fi | curl --fail --silent --max-time 5 -H @- -H "Accept: application/json" http://discovery-server:8761/eureka/apps
+  ' |
     python3 -c 'import json,sys; data=json.load(sys.stdin)["applications"].get("application", []); apps=data if isinstance(data,list) else [data]; expected=set(sys.argv[1:]); healthy={app["name"].lower() for app in apps if any(item.get("status")=="UP" for item in (app.get("instance",[]) if isinstance(app.get("instance",[]),list) else [app["instance"]]))}; sys.exit(0 if expected <= healthy else 1)' "${SERVICES[@]:2}"; then
     registered=true; break
   fi

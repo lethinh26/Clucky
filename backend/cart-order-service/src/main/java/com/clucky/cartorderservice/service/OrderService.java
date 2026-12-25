@@ -6,6 +6,7 @@ import com.clucky.cartorderservice.cart.CartService;
 import com.clucky.cartorderservice.cart.ComboSelectionDto;
 import com.clucky.cartorderservice.config.AccessGuard;
 import com.clucky.cartorderservice.config.CurrentActor;
+import com.clucky.cartorderservice.config.LocaleResolverHelper;
 import com.clucky.cartorderservice.config.RedisConfig;
 import com.clucky.cartorderservice.dto.*;
 import com.clucky.cartorderservice.entity.Order;
@@ -68,6 +69,10 @@ public class OrderService {
     private final org.springframework.transaction.support.TransactionTemplate transactionTemplate;
     private final org.springframework.transaction.PlatformTransactionManager transactionManager;
     private final Random random = new SecureRandom();
+    @org.springframework.beans.factory.annotation.Value("${payment.session-ttl:15m}")
+    private Duration paymentSessionTtl = Duration.ofMinutes(15);
+    @org.springframework.beans.factory.annotation.Value("${clucky.shipping.mock.enabled:true}")
+    private boolean shippingMockEnabled = true;
 
     /** Server and POS use the same identity for a counter draft; points are excluded. */
     private String counterDraftHash(CreateCounterOrderRequest request, long storeId) {
@@ -85,6 +90,13 @@ public class OrderService {
                 line.put("quantity", item.quantity() == null ? 1 : item.quantity());
                 line.put("optionIds", item.resolveOptionIds().stream().sorted().toList());
                 line.put("toppingIds", item.toppingIds() == null ? List.of() : item.toppingIds().stream().sorted().toList());
+                line.put("comboSelections", item.comboSelections() == null ? List.of() : item.comboSelections().stream().map(sel -> {
+                    Map<String, Object> c = new LinkedHashMap<>();
+                    c.put("comboItemId", sel.getComboItemId());
+                    c.put("optionIds", sel.getOptionIds() == null ? List.of() : sel.getOptionIds().stream().sorted().toList());
+                    c.put("toppingIds", sel.getToppingIds() == null ? List.of() : sel.getToppingIds().stream().sorted().toList());
+                    return c;
+                }).sorted(java.util.Comparator.comparing(Map::toString)).toList());
                 return line;
             }).sorted(java.util.Comparator.comparing(Map::toString)).toList());
             return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
@@ -121,10 +133,13 @@ public class OrderService {
             throw new ApiException(ErrorCode.VALIDATION_ERROR, "Danh sách món không được để trống");
         List<CartItemDto> items = new ArrayList<>();
         for (CounterOrderItemRequest item : request.items()) {
+            if (item.quantity() == null || item.quantity() < 1 || item.quantity() > CartService.MAX_ITEM_QUANTITY) {
+                throw new ApiException(ErrorCode.VALIDATION_ERROR, "Số lượng món phải từ 1 đến " + CartService.MAX_ITEM_QUANTITY);
+            }
             CartItemDto dto = new CartItemDto();
             dto.setProductId(item.productId());
             dto.setComboId(item.comboId());
-            dto.setQuantity(item.quantity() != null && item.quantity() > 0 ? item.quantity() : 1);
+            dto.setQuantity(item.quantity());
             dto.setOptionIds(item.resolveOptionIds());
             dto.setToppingIds(item.toppingIds() != null ? item.toppingIds() : List.of());
             dto.setComboSelections(item.comboSelections());
@@ -147,9 +162,7 @@ public class OrderService {
             throw new ApiException(ErrorCode.VALIDATION_ERROR, "Món hoặc chi nhánh không còn khả dụng");
         }
         BigDecimal subtotal = catalog.subtotal();
-        var voucher = promotionClient.validateVoucher(request.voucherCode(), request.voucherInstanceId(), storeId, subtotal);
-        if ((request.voucherCode() != null && !request.voucherCode().isBlank() || request.voucherInstanceId() != null)
-                && !voucher.valid()) throw new ApiException(ErrorCode.VOUCHER_INACTIVE);
+        var voucher = promotionClient.validateVoucher(request.voucherCode(), request.voucherInstanceId(), storeId, subtotal, "COUNTER");
         BigDecimal afterVoucher = subtotal.subtract(voucher.discountAmount()).max(BigDecimal.ZERO);
         int counterPointsRequested = afterVoucher.compareTo(BigDecimal.ZERO) <= 0 ? 0 : request.pointsUsed();
         LoyaltyClient.CounterQuote points = request.loyaltySubject() != null
@@ -262,7 +275,11 @@ public class OrderService {
     }
 
     public OrderPreviewResponse previewOrder(OrderPreviewRequest request, HttpServletRequest httpRequest) {
-        accessGuard.requireCustomer();
+        CurrentActor currentActor = CurrentActor.optional().orElse(null);
+        if (currentActor != null && currentActor.role() != Role.CUSTOMER) {
+            throw new ApiException(ErrorCode.FORBIDDEN);
+        }
+        boolean isCustomer = currentActor != null && currentActor.role() == Role.CUSTOMER;
         if (request.voucherCode() != null && !request.voucherCode().isBlank()) {
             throw new ApiException(ErrorCode.VALIDATION_ERROR,
                     "Checkout Web chỉ áp dụng voucher cá nhân đã nhận trong tài khoản");
@@ -317,9 +334,10 @@ public class OrderService {
         }
         BigDecimal shippingFee = shippingResult.fee() != null ? shippingResult.fee() : BigDecimal.ZERO;
 
-        // Validate voucher with Promotion Service (P1-02)
-        PromotionClient.VoucherResult voucherCalc = promotionClient.validateVoucher(
-                request.voucherCode(), request.voucherInstanceId(), storeId, subtotal);
+        // Validate voucher & loyalty with Promotion Service only for authenticated customers
+        PromotionClient.VoucherResult voucherCalc = isCustomer
+                ? promotionClient.validateVoucher(request.voucherCode(), request.voucherInstanceId(), storeId, subtotal, "WEB")
+                : new PromotionClient.VoucherResult(false, null, BigDecimal.ZERO);
         BigDecimal discountAmount = voucherCalc.discountAmount();
 
         // Check merchandise amount remaining after voucher. If voucher covers all merchandise, points cannot be used.
@@ -327,11 +345,9 @@ public class OrderService {
         int pointsRequested = request.pointsUsed() != null ? request.pointsUsed() : 0;
         int pointsToPreview = merchandiseAfterVoucher.compareTo(BigDecimal.ZERO) <= 0 ? 0 : pointsRequested;
 
-        // Validate loyalty points with Promotion Service (P1-02)
-        LoyaltyClient.Quote loyaltyCalc = loyaltyClient.preview(
-                pointsToPreview,
-                merchandiseAfterVoucher
-        );
+        LoyaltyClient.Quote loyaltyCalc = isCustomer
+                ? loyaltyClient.preview(pointsToPreview, merchandiseAfterVoucher)
+                : new LoyaltyClient.Quote(0, 0, 0, BigDecimal.ZERO, 0, "MEMBER", BigDecimal.ZERO);
         discountAmount = discountAmount.add(loyaltyCalc.tierDiscount());
         int pointsUsed = loyaltyCalc.pointsUsed();
         BigDecimal pointsAmount = loyaltyCalc.pointsAmount();
@@ -450,7 +466,7 @@ public class OrderService {
 
         // Validate voucher with Promotion Service (P1-02: No hardcoded voucher strings)
         PromotionClient.VoucherResult voucherCalc = promotionClient.validateVoucher(
-                request.voucherCode(), request.voucherInstanceId(), request.storeId(), subtotal);
+                request.voucherCode(), request.voucherInstanceId(), request.storeId(), subtotal, "WEB");
         if ((request.voucherCode() != null && !request.voucherCode().isBlank()
                 || request.voucherInstanceId() != null) && !voucherCalc.valid()) {
             throw new ApiException(ErrorCode.VOUCHER_INACTIVE);
@@ -500,6 +516,15 @@ public class OrderService {
         final List<CartItemDto> finalItems = items;
         final String effectivePaymentMethod = paymentMethod;
 
+        // Fetch optional customer email OUTSIDE DB transaction so identity-service latency/outage never holds DB locks or aborts checkout.
+        String resolvedCustomerEmail = null;
+        try {
+            resolvedCustomerEmail = customerProfiles.currentCustomerEmail(customerId);
+        } catch (RuntimeException ex) {
+            LOG.warn("event=checkout_customer_email_unavailable customerId={} err={}", customerId, ex.getMessage());
+        }
+        final String customerEmailSnapshot = resolvedCustomerEmail;
+
         // Phase 1: Persist Order Draft with status PENDING_STOCK
         java.util.concurrent.atomic.AtomicReference<OrderResponse> replayedOrder = new java.util.concurrent.atomic.AtomicReference<>();
         Order draftOrder = transactionTemplate.execute(status -> {
@@ -518,9 +543,8 @@ public class OrderService {
             Order order = new Order();
             order.setOrderCode(generateOrderCode());
             order.setCustomerId(customerId);
-            String customerEmail = customerProfiles.currentCustomerEmail(customerId);
-            order.setCustomerEmail(customerEmail);
-            order.setCustomerEmailVerified(customerEmail != null);
+            order.setCustomerEmail(customerEmailSnapshot);
+            order.setCustomerEmailVerified(customerEmailSnapshot != null);
             order.setStoreId(request.storeId());
             order.setQueueNumber(generateDailyQueueNumber(request.storeId()));
             order.setType(type);
@@ -542,8 +566,6 @@ public class OrderService {
                 order.setDeclaredTransfer(BigDecimal.ZERO);
             }
             // Personal credentials never enter Order persistence or outbound events.
-            order.setVoucherCode(voucherCalc.valid() && request.voucherCode() != null
-                    && voucherCalc.voucherInstanceId() == null ? request.voucherCode().trim() : null);
             order.setReceiverName(request.receiverName().trim());
             order.setReceiverPhone(request.receiverPhone().trim());
             order.setDeliveryAddress(request.deliveryAddress() == null ? null : request.deliveryAddress().trim());
@@ -592,10 +614,10 @@ public class OrderService {
                     throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Đơn đã kết thúc giữ hàng");
                 }
 
-                if (order.getVoucherCode() != null || request.voucherInstanceId() != null) {
+                if (request.voucherInstanceId() != null) {
                     voucherRecovery.track(order.getId());
                     loyaltyClient.reserveVoucher(order.getId(), customerId, order.getStoreId(),
-                            order.getVoucherCode(), request.voucherInstanceId(), subtotal, voucherCalc.discountAmount());
+                            null, request.voucherInstanceId(), subtotal, voucherCalc.discountAmount());
                 }
                 if (voucherCalc.valid() && jdbc != null) {
                     jdbc.update("""
@@ -624,14 +646,18 @@ public class OrderService {
                     CatalogClient.ValidatedCatalogItem validated = catalogValidation.items().get(i);
                     BigDecimal unitPrice = validated.unitPrice();
                     BigDecimal extraPrice = validated.extraPrice() != null ? validated.extraPrice() : BigDecimal.ZERO;
-                    String itemName = validated.name();
+                    LocalizedText itemNameI18n = validated.nameI18n() != null
+                            ? validated.nameI18n()
+                            : (it.getItemNameI18n() != null
+                                ? it.getItemNameI18n()
+                                : LocalizedText.ofSingle(validated.name()));
 
                     OrderItem item = new OrderItem();
                     item.setOrderId(order.getId());
                     item.setItemType(it.getProductId() != null ? "PRODUCT" : "COMBO");
                     item.setProductId(it.getProductId());
                     item.setComboId(it.getComboId());
-                    item.setItemName(itemName);
+                    item.setItemName(itemNameI18n);
                     item.setUnitPrice(unitPrice.add(extraPrice));
                     item.setQuantity(it.getQuantity());
                     item.setNote(it.getNote());
@@ -664,6 +690,9 @@ public class OrderService {
                 }
 
                 order.setStatus(initialStatus);
+                if (OrderStatus.PENDING_PAYMENT.name().equals(initialStatus) && order.getPaymentExpiresAt() == null) {
+                    order.setPaymentExpiresAt(Instant.now().plus(paymentSessionTtl).truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+                }
                 order = orderRepository.save(order);
 
                 OrderStatusHistory history = new OrderStatusHistory();
@@ -676,8 +705,22 @@ public class OrderService {
                 history.setCreatedAt(Instant.now());
                 orderStatusHistoryRepository.save(history);
 
-                // Clear user cart in Redis only when order is successfully created
-                cartService.clearCart(userCartKey);
+                // Clear user cart in Redis ONLY after DB transaction commits so rollback never wipes the cart.
+                if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+                    org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                            new org.springframework.transaction.support.TransactionSynchronization() {
+                                @Override
+                                public void afterCommit() {
+                                    try {
+                                        cartService.clearCart(userCartKey);
+                                    } catch (RuntimeException ex) {
+                                        LOG.warn("event=cart_clear_after_commit_failed key={} err={}", userCartKey, ex.getMessage());
+                                    }
+                                }
+                            });
+                } else {
+                    cartService.clearCart(userCartKey);
+                }
 
                 LOG.info("event=order_created orderId={} orderCode={} customerId={} storeId={} total={} paymentMethod={}",
                         order.getId(), order.getOrderCode(), customerId, order.getStoreId(), order.getTotalAmount(), effectivePaymentMethod);
@@ -708,15 +751,29 @@ public class OrderService {
 
         Long effectiveStoreId;
         if (actor.role() == Role.ADMIN) {
-            if (request.storeId() == null) {
-                throw new ApiException(ErrorCode.VALIDATION_ERROR, "storeId is required for ADMIN");
+            if (request.storeId() == null || request.storeId() <= 0) {
+                throw new ApiException(ErrorCode.VALIDATION_ERROR, "storeId is required and must be positive for ADMIN");
             }
             effectiveStoreId = request.storeId();
         } else {
-            if (actor.storeId() == null) {
+            if (actor.storeId() == null || actor.storeId() <= 0) {
                 throw new AccessDeniedException("Store ID missing in staff token");
             }
+            if (request.storeId() != null && !request.storeId().equals(actor.storeId())) {
+                throw new AccessDeniedException("Store mismatch");
+            }
             effectiveStoreId = actor.storeId();
+        }
+
+        String requestedDiningOption = (request.diningOption() != null && !request.diningOption().isBlank())
+                ? request.diningOption().trim().toUpperCase(Locale.ROOT) : "TAKE_AWAY";
+        if (!Set.of("DINE_IN", "TAKE_AWAY").contains(requestedDiningOption)) {
+            throw new ApiException(ErrorCode.VALIDATION_ERROR, "diningOption không hợp lệ");
+        }
+        String requestedPaymentMethod = (request.paymentMethod() != null && !request.paymentMethod().isBlank())
+                ? request.paymentMethod().trim().toUpperCase(Locale.ROOT) : "CASH";
+        if (!Set.of("CASH", "BANK_TRANSFER", "SPLIT").contains(requestedPaymentMethod)) {
+            throw new ApiException(ErrorCode.VALIDATION_ERROR, "Phương thức thanh toán POS không hợp lệ");
         }
 
         if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.indexOf('\0') >= 0 || idempotencyKey.trim().length() > 128) {
@@ -741,10 +798,13 @@ public class OrderService {
 
         List<CartItemDto> items = new ArrayList<>();
         for (CounterOrderItemRequest it : request.items()) {
+            if (it.quantity() == null || it.quantity() < 1 || it.quantity() > CartService.MAX_ITEM_QUANTITY) {
+                throw new ApiException(ErrorCode.VALIDATION_ERROR, "Số lượng món phải từ 1 đến " + CartService.MAX_ITEM_QUANTITY);
+            }
             CartItemDto itemDto = new CartItemDto();
             itemDto.setProductId(it.productId());
             itemDto.setComboId(it.comboId());
-            itemDto.setQuantity(it.quantity() != null && it.quantity() > 0 ? it.quantity() : 1);
+            itemDto.setQuantity(it.quantity());
             itemDto.setOptionIds(it.resolveOptionIds());
             itemDto.setToppingIds(it.toppingIds() != null ? it.toppingIds() : List.of());
             itemDto.setComboSelections(it.comboSelections());
@@ -760,15 +820,27 @@ public class OrderService {
             boolean isInventoryIssue = false;
             if (catalogValidation.items() != null) {
                 for (CatalogClient.ValidatedCatalogItem vi : catalogValidation.items()) {
-                    if (!vi.available() && vi.reason() != null &&
-                            (vi.reason().toLowerCase().contains("tồn kho") || vi.reason().toLowerCase().contains("hết hàng"))) {
-                        isInventoryIssue = true;
-                        msg = vi.reason();
-                        break;
+                    if (!vi.available()) {
+                        String reasonLower = vi.reason() != null ? vi.reason().toLowerCase(Locale.ROOT) : "";
+                        boolean itemInventory = vi.insufficientStock()
+                                || "INSUFFICIENT_INVENTORY".equals(vi.errorCode())
+                                || reasonLower.contains("tồn kho")
+                                || reasonLower.contains("hết hàng")
+                                || reasonLower.contains("insufficient stock")
+                                || reasonLower.contains("out of stock");
+                        if (itemInventory) {
+                            isInventoryIssue = true;
+                            if (vi.reason() != null) {
+                                msg = vi.reason();
+                            }
+                            break;
+                        }
                     }
                 }
             }
-            if (isInventoryIssue || msg.toLowerCase().contains("tồn kho") || msg.toLowerCase().contains("hết hàng")) {
+            String msgLower = msg.toLowerCase(Locale.ROOT);
+            if (isInventoryIssue || msgLower.contains("tồn kho") || msgLower.contains("hết hàng")
+                    || msgLower.contains("insufficient stock") || msgLower.contains("out of stock")) {
                 throw new ApiException(ErrorCode.INSUFFICIENT_INVENTORY, msg);
             }
             throw new ApiException(ErrorCode.VALIDATION_ERROR, msg);
@@ -782,7 +854,7 @@ public class OrderService {
         BigDecimal subtotal = catalogValidation.subtotal();
         String draftHash = counterDraftHash(request, effectiveStoreId);
         PromotionClient.VoucherResult counterVoucher = promotionClient.validateVoucher(
-                request.voucherCode(), request.voucherInstanceId(), effectiveStoreId, subtotal);
+                request.voucherCode(), request.voucherInstanceId(), effectiveStoreId, subtotal, "COUNTER");
         boolean wantsVoucher = (request.voucherCode() != null && !request.voucherCode().isBlank())
                 || request.voucherInstanceId() != null;
         if (wantsVoucher && !counterVoucher.valid())
@@ -801,9 +873,8 @@ public class OrderService {
         // Generate daily queueNumber (1-999) per store
         int queueNumber = generateDailyQueueNumber(effectiveStoreId);
 
-        String diningOption = "DINE_IN".equalsIgnoreCase(request.diningOption()) ? "DINE_IN" : "TAKE_AWAY";
-        String paymentMethod = (request.paymentMethod() != null && !request.paymentMethod().isBlank())
-                ? request.paymentMethod().trim().toUpperCase() : "CASH";
+        String diningOption = requestedDiningOption;
+        String paymentMethod = requestedPaymentMethod;
         if (amountToCollect.signum() == 0) paymentMethod = "CASH";
 
         final String effectivePaymentMethod = paymentMethod;
@@ -927,7 +998,9 @@ public class OrderService {
                     item.setItemType(it.getProductId() != null ? "PRODUCT" : "COMBO");
                     item.setProductId(it.getProductId());
                     item.setComboId(it.getComboId());
-                    item.setItemName(validated.name());
+                    item.setItemName(validated.nameI18n() != null
+                            ? validated.nameI18n()
+                            : LocalizedText.ofSingle(validated.name()));
                     item.setUnitPrice(effectiveUnitPrice);
                     item.setQuantity(it.getQuantity());
                     item.setNote(it.getNote());
@@ -966,6 +1039,7 @@ public class OrderService {
 
                 // Transactional Outbox
                 orderEventPublisher.publishOrderCreated(order, savedItems, catalogValidation.stockQuantities());
+                orderEventPublisher.auditOrderAction(order, "COUNTER_ORDER_CREATED");
 
                 LOG.info("event=counter_order_created orderId={} orderCode={} queueNumber={} storeId={} total={}",
                         order.getId(), order.getOrderCode(), queueNumber, effectiveStoreId, order.getTotalAmount());
@@ -1114,8 +1188,9 @@ public class OrderService {
         // P1.1: Release voucher and loyalty points if applied
         voucherRecovery.cancelled(order.getId());
 
+        boolean restoreStock = !Set.of("PREPARING", "READY").contains(currentStatus);
         // Publish order.cancelled Kafka event via Transactional Outbox
-        orderEventPublisher.publishOrderCancelled(order, items, history.getReason());
+        orderEventPublisher.publishOrderCancelled(order, items, history.getReason(), false, restoreStock);
 
         return DomainMapper.toResponse(order, items, histories);
     }
@@ -1152,8 +1227,9 @@ public class OrderService {
         // P1.1: Release voucher and loyalty points if applied
         voucherRecovery.cancelled(order.getId());
 
+        boolean restoreStock = !Set.of("PREPARING", "READY").contains(currentStatus);
         // Publish order.cancelled Kafka event via Transactional Outbox
-        orderEventPublisher.publishOrderCancelled(order, items, history.getReason());
+        orderEventPublisher.publishOrderCancelled(order, items, history.getReason(), false, restoreStock);
 
         return DomainMapper.toResponse(order, items, histories);
     }
@@ -1173,7 +1249,7 @@ public class OrderService {
         if (stores.isEmpty()) throw new ApiException(ErrorCode.RESOURCE_NOT_FOUND);
         accessGuard.requireStore(stores.getFirst());
         if (paymentClient == null) throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
-        boolean existingPaymentActivity = paymentClient.hasCounterActivity(id);
+        PaymentClient.CounterActivityStatus activity = paymentClient.counterActivityStatus(id);
 
         return transactionTemplate.execute(status -> {
             Order order = orderRepository.lockById(id)
@@ -1186,10 +1262,29 @@ public class OrderService {
             if (request.version() != null && !Objects.equals(request.version(), order.getVersion()))
                 throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Đơn đã thay đổi, vui lòng tải lại");
             if (!method.equals(order.getPaymentMethod())) {
-                if (order.isCounterPaymentStarted() || existingPaymentActivity)
+                boolean expiredAndUnfunded = activity.resettable()
+                        && "CASH".equals(method)
+                        && order.getPaymentExpiresAt() != null
+                        && !order.getPaymentExpiresAt().isAfter(Instant.now());
+                if ((order.isCounterPaymentStarted() || activity.started()) && !expiredAndUnfunded)
                     throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Đơn đã có phiên QR hoặc thao tác thu tiền, không thể đổi phương thức");
+                String oldMethod = order.getPaymentMethod();
                 order.setPaymentMethod(method);
+                if (expiredAndUnfunded) {
+                    order.setPaymentExpiresAt(null);
+                    order.setCounterPaymentStarted(false);
+                }
                 order = orderRepository.saveAndFlush(order);
+                OrderStatusHistory history = new OrderStatusHistory();
+                history.setOrderId(order.getId());
+                history.setFromStatus(order.getStatus());
+                history.setToStatus(order.getStatus());
+                history.setChangedBy(actor.userId());
+                history.setChangedRole(actor.role().name());
+                history.setReason("Đổi phương thức thanh toán quầy: " + oldMethod + " -> " + method);
+                history.setCreatedAt(Instant.now());
+                orderStatusHistoryRepository.save(history);
+                orderEventPublisher.auditOrderAction(order, "COUNTER_PAYMENT_METHOD_CHANGED");
             }
             return DomainMapper.toResponse(order, orderItemRepository.findByOrderIdOrderByIdAsc(id),
                     orderStatusHistoryRepository.findByOrderIdOrderByCreatedAtAsc(id));
@@ -1209,14 +1304,15 @@ public class OrderService {
 
         String current = order.getStatus().toUpperCase();
         String target = request.status().trim().toUpperCase();
-        if ("DELIVERY".equalsIgnoreCase(order.getType()) && Set.of("SHIPPING", "COMPLETED", "DELIVERY_FAILED").contains(target)) {
+        CurrentActor actor = CurrentActor.require();
+        boolean manualDeliveryAllowed = !shippingMockEnabled
+                && Set.of(Role.STORE_MANAGER, Role.ADMIN).contains(actor.role());
+        if ("DELIVERY".equalsIgnoreCase(order.getType()) && Set.of("SHIPPING", "COMPLETED", "DELIVERY_FAILED").contains(target)
+                && !manualDeliveryAllowed) {
             throw new ApiException(ErrorCode.RESOURCE_CONFLICT,
                     "Đơn giao hàng do hệ thống vận chuyển mô phỏng cập nhật, không thể kết thúc thủ công.");
         }
         if ("CANCELLED".equals(target)) {
-            if (Set.of("PREPARING", "READY").contains(current)) {
-                throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Không thể hủy đơn hàng đã chế biến");
-            }
             cancellationReason(order, request.note());
         }
 
@@ -1227,8 +1323,10 @@ public class OrderService {
         }
 
         if ("COMPLETED".equals(target)) {
-            if (order.getPaymentStatus() == null || "PENDING".equalsIgnoreCase(order.getPaymentStatus())
-                    || !Set.of("PAID", "COLLECTED").contains(order.getPaymentStatus())) {
+            boolean deliveryCodManual = manualDeliveryAllowed && "DELIVERY".equalsIgnoreCase(order.getType())
+                    && "COD".equalsIgnoreCase(order.getPaymentMethod());
+            if (!deliveryCodManual && (order.getPaymentStatus() == null || "PENDING".equalsIgnoreCase(order.getPaymentStatus())
+                    || !Set.of("PAID", "COLLECTED").contains(order.getPaymentStatus()))) {
                 throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Đơn hàng chưa được thanh toán đầy đủ trước khi bàn giao.");
             }
         }
@@ -1245,11 +1343,19 @@ public class OrderService {
             return DomainMapper.toResponse(order, items, histories);
         }
 
+        boolean managerUnpaidCancelAfterCook = "CANCELLED".equals(target)
+                && Set.of("PREPARING", "READY").contains(current)
+                && "PENDING".equalsIgnoreCase(order.getPaymentStatus())
+                && Set.of(Role.STORE_MANAGER, Role.ADMIN).contains(actor.role());
         boolean valid = switch (current) {
             case "PENDING_PAYMENT" -> "CONFIRMED".equals(target) || "CANCELLED".equals(target);
             case "CONFIRMED" -> "PREPARING".equals(target) || "CANCELLED".equals(target);
-            case "PREPARING" -> "READY".equals(target);
-            case "READY" -> "COMPLETED".equals(target) && "PICKUP".equalsIgnoreCase(order.getType());
+            case "PREPARING" -> "READY".equals(target) || managerUnpaidCancelAfterCook;
+            case "READY" -> ("COMPLETED".equals(target) && "PICKUP".equalsIgnoreCase(order.getType()))
+                    || ("SHIPPING".equals(target) && manualDeliveryAllowed && "DELIVERY".equalsIgnoreCase(order.getType()))
+                    || managerUnpaidCancelAfterCook;
+            case "SHIPPING" -> manualDeliveryAllowed && "DELIVERY".equalsIgnoreCase(order.getType())
+                    && Set.of("COMPLETED", "DELIVERY_FAILED").contains(target);
             default -> false;
         };
 
@@ -1261,7 +1367,6 @@ public class OrderService {
         order.setStatus(target);
         order = orderRepository.save(order);
 
-        CurrentActor actor = CurrentActor.require();
         OrderStatusHistory history = new OrderStatusHistory();
         history.setOrderId(order.getId());
         history.setFromStatus(current);
@@ -1284,9 +1389,16 @@ public class OrderService {
             orderEventPublisher.publishOrderCompleted(order, items);
         } else if (OrderStatus.CANCELLED.name().equals(target)) {
             voucherRecovery.cancelled(order.getId());
-            orderEventPublisher.publishOrderCancelled(order, items, history.getReason());
+            boolean restoreStock = !Set.of("PREPARING", "READY").contains(current);
+            orderEventPublisher.publishOrderCancelled(order, items, history.getReason(), false, restoreStock);
         } else {
             orderEventPublisher.publishOrderStatusChanged(order, items, current);
+            if ("DELIVERY_FAILED".equals(target)) {
+                voucherRecovery.cancelled(order.getId());
+                if ("BANK_TRANSFER".equals(order.getPaymentMethod()) && "PAID".equals(order.getPaymentStatus())) {
+                    orderEventPublisher.enqueueRefundWork(order.getId());
+                }
+            }
         }
 
         return DomainMapper.toResponse(order, items, histories);
@@ -1421,10 +1533,11 @@ public class OrderService {
                     }
                 }
             }
+            String lang = LocaleResolverHelper.currentRequestLang();
             CartItemDto cartItem = new CartItemDto(
                     it.getProductId(),
                     it.getComboId(),
-                    it.getItemName(),
+                    it.resolveItemName(lang),
                     it.getQuantity() != null && it.getQuantity() > 0 ? it.getQuantity() : 1,
                     it.getUnitPrice(),
                     optionIds,
@@ -1432,9 +1545,10 @@ public class OrderService {
                     it.getNote(),
                     order.getStoreId()
             );
+            cartItem.setItemNameI18n(it.getItemName());
             cartItem.setComboSelections(comboSelections);
-            cartItem.setOptionsSnapshot(it.getOptionsSnapshot());
-            cartItem.setToppingsSnapshot(it.getToppingsSnapshot());
+            cartItem.setOptionsSnapshot(LocalizedText.localizeSnapshotNode(it.getOptionsSnapshot(), lang));
+            cartItem.setToppingsSnapshot(LocalizedText.localizeSnapshotNode(it.getToppingsSnapshot(), lang));
             cartService.addItem(cartKey, cartItem, CartService.CUSTOMER_CART_TTL);
         }
 
@@ -1511,6 +1625,53 @@ public class OrderService {
                 customerId, effectiveStoreId, cleanStatus, cleanPaymentStatus, cleanOrderSource,
                 createdFrom, createdTo, orderCodePattern, queueNumber, pageable);
         return mapToOrderResponsePage(orderPage);
+    }
+
+    @Transactional(readOnly = true)
+    public OrderDashboardSummaryResponse getDashboardSummary(
+            Long requestedStoreId,
+            java.util.function.Function<Long, Long> openRefundCounter
+    ) {
+        CurrentActor actor = CurrentActor.require();
+        if (actor.role() != Role.ADMIN && actor.role() != Role.STORE_MANAGER) {
+            throw new ApiException(ErrorCode.FORBIDDEN);
+        }
+        if (requestedStoreId != null && requestedStoreId <= 0) {
+            throw new ApiException(ErrorCode.VALIDATION_ERROR);
+        }
+        Long effectiveStoreId = accessGuard.effectiveStore(requestedStoreId);
+        if (actor.role() == Role.STORE_MANAGER) {
+            if (effectiveStoreId == null || effectiveStoreId <= 0) {
+                throw new ApiException(ErrorCode.FORBIDDEN);
+            }
+            if (requestedStoreId != null && !requestedStoreId.equals(effectiveStoreId)) {
+                throw new ApiException(ErrorCode.FORBIDDEN);
+            }
+        }
+
+        ZoneId vnZone = ZoneId.of("Asia/Ho_Chi_Minh");
+        LocalDate today = LocalDate.now(vnZone);
+        Instant startOfDay = today.atStartOfDay(vnZone).toInstant();
+        Instant endOfDay = today.plusDays(1).atStartOfDay(vnZone).toInstant();
+
+        long todayOrderCount = orderRepository.countOrdersForDateRange(effectiveStoreId, startOfDay, endOfDay);
+        long todayCancelledCount = orderRepository.countOrdersByStatusForDateRange(effectiveStoreId, "CANCELLED", startOfDay, endOfDay);
+        long activeKitchenCount = orderRepository.countActiveKitchenOrders(effectiveStoreId);
+        long openRefundCount = openRefundCounter != null ? openRefundCounter.apply(effectiveStoreId) : 0L;
+
+        Pageable topFive = org.springframework.data.domain.PageRequest.of(
+                0, 5, org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "createdAt", "id"));
+        Page<Order> recentPage = orderRepository.findOrdersFiltered(
+                null, effectiveStoreId, null, null, null, null, null, "%", null, topFive);
+        List<OrderResponse> recentOrders = mapToOrderResponsePage(recentPage).content();
+
+        return new OrderDashboardSummaryResponse(
+                todayOrderCount,
+                activeKitchenCount,
+                todayCancelledCount,
+                openRefundCount,
+                recentOrders
+        );
     }
 
     // P2.3: Extracted common lookup and security verification for order details
@@ -1608,6 +1769,10 @@ public class OrderService {
             CartItemDto item = items.get(index);
             CatalogClient.ValidatedCatalogItem validated = validatedItems.get(index);
             BigDecimal extraPrice = validated.extraPrice() != null ? validated.extraPrice() : BigDecimal.ZERO;
+            item.setItemName(validated.name());
+            item.setItemNameI18n(validated.nameI18n() != null
+                    ? validated.nameI18n()
+                    : LocalizedText.ofSingle(validated.name()));
             item.setUnitPrice(validated.unitPrice().add(extraPrice));
             item.setLineTotal(validated.lineTotal());
             if (item.getComboId() != null) {
@@ -1624,9 +1789,14 @@ public class OrderService {
 
     private String cancellationReason(Order order, String reason) {
         if (Set.of("PREPARING", "READY").contains(order.getStatus())) {
-            throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Không thể hủy đơn hàng đã chế biến");
-        }
-        if (!Set.of("PENDING_PAYMENT", "CONFIRMED").contains(order.getStatus())) {
+            CurrentActor actor = CurrentActor.optional().orElse(null);
+            boolean managerUnpaidOverride = actor != null
+                    && Set.of(Role.STORE_MANAGER, Role.ADMIN).contains(actor.role())
+                    && "PENDING".equalsIgnoreCase(order.getPaymentStatus());
+            if (!managerUnpaidOverride) {
+                throw new ApiException(ErrorCode.RESOURCE_CONFLICT, "Không thể hủy đơn hàng đã chế biến");
+            }
+        } else if (!Set.of("PENDING_PAYMENT", "CONFIRMED").contains(order.getStatus())) {
             throw new ApiException(ErrorCode.RESOURCE_CONFLICT);
         }
         if (reason == null || reason.isBlank() || reason.trim().length() > 1000) {

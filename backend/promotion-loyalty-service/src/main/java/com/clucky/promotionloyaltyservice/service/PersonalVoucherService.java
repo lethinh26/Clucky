@@ -26,9 +26,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,6 +71,10 @@ public class PersonalVoucherService {
         this.audit = audit;
         // Explicit voucher keys take precedence. Existing installations without
         // them derive separate, stable keys from the already required JWT secret.
+        if (hmacKey == null || hmacKey.isBlank() || encryptionKey == null || encryptionKey.isBlank()) {
+            org.slf4j.LoggerFactory.getLogger(PersonalVoucherService.class)
+                    .warn("event=security_key_fallback key=CLUCKY_VOUCHER_KEYS fallback=JWT_SECRET");
+        }
         this.hmacKey = hmacKey == null || hmacKey.isBlank()
                 ? derivedKey(jwtSecret, "clucky-personal-voucher-hmac-v1") : hmacKey;
         this.encryptionKey = encryptionKey == null || encryptionKey.isBlank()
@@ -92,6 +99,11 @@ public class PersonalVoucherService {
 
     @Transactional
     public PersonalVoucherView claim(Long campaignId, long ownerId) {
+        return claim(campaignId, ownerId, "vi");
+    }
+
+    @Transactional
+    public PersonalVoucherView claim(Long campaignId, long ownerId, String lang) {
         if (campaignId == null || campaignId <= 0 || ownerId <= 0) throw new ApiException(ErrorCode.VALIDATION_ERROR);
         Voucher campaign = campaigns.findByIdWithLock(campaignId)
                 .orElseThrow(() -> new ApiException(ErrorCode.VOUCHER_NOT_FOUND));
@@ -99,8 +111,9 @@ public class PersonalVoucherService {
             throw new ApiException(ErrorCode.VOUCHER_NOT_FOUND);
         var existing = jdbc.queryForList("SELECT * FROM promotion_service.customer_voucher_instances WHERE campaign_id=? AND customer_id=?",
                 campaignId, ownerId);
-        if (!existing.isEmpty()) return view(existing.getFirst(), campaign, false);
+        if (!existing.isEmpty()) return view(existing.getFirst(), campaign, false, lang);
         checkCampaign(campaign, Instant.now());
+        checkQuota(campaign);
         // Claiming does not consume campaign usage or reserve a quota slot.
         String selector = randomChars(12);
         String code = "CK1-" + selector + "-" + randomChars(32);
@@ -114,23 +127,46 @@ public class PersonalVoucherService {
                 java.sql.Timestamp.from(campaign.getEndAt()));
         audit.record(ownerId, Role.CUSTOMER.name(), null, "VOUCHER_CLAIMED",
                 "VOUCHER_CAMPAIGN", campaignId, Map.of(), Map.of("instanceId", id.toString()));
-        return view(jdbc.queryForMap("SELECT * FROM promotion_service.customer_voucher_instances WHERE id=?", id), campaign, false);
+        return view(jdbc.queryForMap("SELECT * FROM promotion_service.customer_voucher_instances WHERE id=?", id), campaign, false, lang);
     }
 
     @Transactional(readOnly = true)
     public List<PersonalVoucherView> mine(long ownerId) {
-        var result = new ArrayList<PersonalVoucherView>();
+        return mine(ownerId, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public List<PersonalVoucherView> mine(long ownerId, String lang) {
         var rows = jdbc.queryForList("SELECT * FROM promotion_service.customer_voucher_instances WHERE customer_id=? ORDER BY issued_at DESC", ownerId);
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        Set<Long> campaignIds = new LinkedHashSet<>();
         for (var row : rows) {
-            var campaign = campaigns.findById(number(row, "campaign_id"))
-                    .orElseThrow(() -> new ApiException(ErrorCode.VOUCHER_NOT_FOUND));
-            result.add(view(row, campaign, false));
+            campaignIds.add(number(row, "campaign_id"));
+        }
+        Map<Long, Voucher> campaignsById = new HashMap<>();
+        for (Voucher campaign : campaigns.findAllByIdInWithStoreIds(campaignIds)) {
+            campaignsById.put(campaign.getId(), campaign);
+        }
+        var result = new ArrayList<PersonalVoucherView>(rows.size());
+        for (var row : rows) {
+            Voucher campaign = campaignsById.get(number(row, "campaign_id"));
+            if (campaign == null) {
+                throw new ApiException(ErrorCode.VOUCHER_NOT_FOUND);
+            }
+            result.add(view(row, campaign, false, lang));
         }
         return result;
     }
 
     @Transactional(readOnly = true)
     public PersonalVoucherView detail(UUID instanceId, long ownerId) {
+        return detail(instanceId, ownerId, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public PersonalVoucherView detail(UUID instanceId, long ownerId, String lang) {
         var rows = jdbc.queryForList(
                 "SELECT * FROM promotion_service.customer_voucher_instances WHERE id=? AND customer_id=?",
                 instanceId, ownerId);
@@ -138,11 +174,16 @@ public class PersonalVoucherService {
         var row = rows.getFirst();
         var campaign = campaigns.findById(number(row, "campaign_id"))
                 .orElseThrow(() -> new ApiException(ErrorCode.VOUCHER_NOT_FOUND));
-        return view(row, campaign, true);
+        return view(row, campaign, true, lang);
     }
 
     @Transactional(readOnly = true)
     public ValidateVoucherResponse validate(ValidateVoucherRequest request) {
+        return validate(request, "vi");
+    }
+
+    @Transactional(readOnly = true)
+    public ValidateVoucherResponse validate(ValidateVoucherRequest request, String lang) {
         if (request == null || request.getOrderAmount() == null || request.getOrderAmount().signum() < 0
                 || request.getOrderAmount().stripTrailingZeros().scale() > 0
                 || request.getOrderAmount().precision() > 12 || request.getStoreId() == null || request.getStoreId() <= 0
@@ -170,7 +211,7 @@ public class PersonalVoucherService {
         checkQuota(campaign);
         BigDecimal discount = discount(campaign, request.getOrderAmount());
         ValidateVoucherResponse response = ValidateVoucherResponse.valid(
-                discount, VoucherResponse.fromPublicEntity(campaign, Instant.now()));
+                discount, VoucherResponse.fromPublicEntity(campaign, Instant.now(), lang));
         response.setVoucherInstanceId((UUID) row.get("id"));
         return response;
     }
@@ -287,14 +328,14 @@ public class PersonalVoucherService {
                 eventId == null ? action.toLowerCase(Locale.ROOT)+"-"+orderId : eventId);
     }
 
-    private PersonalVoucherView view(Map<String,Object> row, Voucher campaign, boolean reveal) {
+    private PersonalVoucherView view(Map<String,Object> row, Voucher campaign, boolean reveal, String lang) {
         String state = (String) row.get("state");
         Instant expiresAt = instant(row,"expires_at");
         if ("ISSUED".equals(state) && Instant.now().isAfter(expiresAt)) state = "EXPIRED";
         String code = reveal && "ISSUED".equals(state) ? decrypt((String)row.get("code_ciphertext")) : null;
         return new PersonalVoucherView((UUID)row.get("id"),campaign.getId(),state,
                 instant(row,"issued_at"),expiresAt,code,code == null ? null : "CLUCKY:V1:"+code,
-                VoucherResponse.fromPublicEntity(campaign, Instant.now()));
+                VoucherResponse.fromPublicEntity(campaign, Instant.now(), lang));
     }
 
     private Map<String,Object> findInstance(UUID id) {
@@ -345,7 +386,7 @@ public class PersonalVoucherService {
 
     private void checkQuota(Voucher campaign) {
         if (campaign.getTotalLimit() != null && campaign.getTotalLimit() > 0
-                && (long) campaign.getUsedCount() + campaign.getReservedCount() >= campaign.getTotalLimit())
+                && (long) campaign.getUsedCount() + campaign.getReservedCount() + campaign.getPrintedUnredeemed() >= campaign.getTotalLimit())
             throw new ApiException(ErrorCode.VOUCHER_EXHAUSTED);
     }
 
@@ -367,13 +408,19 @@ public class PersonalVoucherService {
             throw new ApiException(ErrorCode.FORBIDDEN);
     }
 
+    private static final org.springframework.data.redis.core.script.DefaultRedisScript<Long> RATE_LIMIT_SCRIPT =
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                    "local c = redis.call('INCR', KEYS[1]); "
+                            + "if c == 1 or redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; "
+                            + "return c;",
+                    Long.class);
+
     private void limitAttempts(long actorId) {
         // Fail closed if the shared rate limiter is unavailable; never log the presented code.
         try {
-            String key = "clucky:voucher:attempt:"+actorId;
-            Long count = redis.opsForValue().increment(key);
+            String key = "clucky:voucher:attempt:" + actorId;
+            Long count = redis.execute(RATE_LIMIT_SCRIPT, List.of(key), "60");
             if (count == null) throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE);
-            if (count == 1) redis.expire(key,Duration.ofMinutes(1));
             if (count > 30) throw new ApiException(ErrorCode.TOO_MANY_REQUESTS);
         } catch (ApiException failure) { throw failure; }
         catch (RuntimeException failure) { throw new ApiException(ErrorCode.DEPENDENCY_UNAVAILABLE); }

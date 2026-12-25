@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Component
@@ -61,6 +62,7 @@ public class OrderEventPublisher {
     public void publishOrderCompleted(Order order, List<OrderItem> items) {
         ObjectNode payload = buildOrderPayload(order, items, null, null);
         publish(TOPIC_ORDER_COMPLETED, order, payload);
+        auditOperation(order, "ORDER_COMPLETED");
     }
 
     /** Mock shipping may finish an order funded only by a virtual rider advance. */
@@ -75,16 +77,31 @@ public class OrderEventPublisher {
     }
 
     public void publishOrderCancelled(Order order, List<OrderItem> items, String reason) {
-        publishOrderCancelled(order, items, reason, false);
+        publishOrderCancelled(order, items, reason, false, true);
     }
 
     public void publishOrderCancelled(Order order, List<OrderItem> items, String reason, boolean paymentExpired) {
+        publishOrderCancelled(order, items, reason, paymentExpired, true);
+    }
+
+    public void publishOrderCancelled(Order order, List<OrderItem> items, String reason, boolean paymentExpired, boolean restoreStock) {
         ObjectNode payload = buildOrderPayload(order, items, null, reason);
         payload.put("paymentExpired", paymentExpired);
+        payload.put("restoreStock", restoreStock);
         publish(TOPIC_ORDER_CANCELLED, order, payload);
-        if (!paymentExpired && "BANK_TRANSFER".equals(order.getPaymentMethod()))
+        if (Set.of("BANK_TRANSFER", "SPLIT").contains(order.getPaymentMethod()) && jdbc != null)
             jdbc.update("INSERT INTO order_service.cancellation_refund_work(order_id) VALUES (?) ON CONFLICT DO NOTHING", order.getId());
         auditOperation(order, "ORDER_CANCELLED");
+    }
+
+    public void enqueueRefundWork(Long orderId) {
+        if (orderId != null && jdbc != null) {
+            jdbc.update("INSERT INTO order_service.cancellation_refund_work(order_id) VALUES (?) ON CONFLICT DO NOTHING", orderId);
+        }
+    }
+
+    public void auditOrderAction(Order order, String action) {
+        auditOperation(order, action);
     }
 
     public void publishRefundEvent(String topic, com.clucky.cartorderservice.entity.RefundRequest refund, Order order, String reason) {
@@ -202,9 +219,6 @@ public class OrderEventPublisher {
         if (order.getTotalAmount() != null) {
             payload.put("totalAmount", order.getTotalAmount());
         }
-        if (order.getVoucherCode() != null) {
-            payload.put("voucherCode", order.getVoucherCode());
-        }
         if (order.getReceiverName() != null) {
             payload.put("receiverName", order.getReceiverName());
         }
@@ -239,7 +253,10 @@ public class OrderEventPublisher {
                 if (item.getComboId() != null) {
                     itemNode.put("comboId", item.getComboId());
                 }
-                itemNode.put("itemName", item.getItemName());
+                itemNode.put("itemName", item.resolveItemName("vi"));
+                if (item.getItemName() != null) {
+                    itemNode.set("itemNameI18n", objectMapper.valueToTree(item.getItemName()));
+                }
                 if (item.getUnitPrice() != null) {
                     itemNode.put("unitPrice", item.getUnitPrice());
                 }

@@ -44,6 +44,9 @@ import { CounterQrScanner } from './CounterQrScanner';
 import styles from "./counter-order.module.css";
 import { FoodImage } from "../../../components/ui/FoodImage";
 import { posUnavailableReason } from "../../../lib/pos-availability";
+import { matchesBilingualSearch, normalizeForBilingualSearch, pickLocalized } from "../../../lib/bilingual";
+import { classifyPosProductCategory, roundCashTotal } from "../../../lib/counter-payment-utils";
+import i18n from "../../../i18n";
 
 interface CounterOrderModalProps {
   open: boolean;
@@ -53,9 +56,8 @@ interface CounterOrderModalProps {
   existingOrderCount?: number;
 }
 
-const currencyFormatter = new Intl.NumberFormat("vi-VN");
 const formatVnd = (val: number) => {
-  return currencyFormatter.format(val) + " đ";
+  return `${new Intl.NumberFormat(i18n.language?.startsWith("en") ? "en-US" : "vi-VN").format(val)} ${i18n.t("common:currency")}`;
 };
 
 type SafeCounterDraft = {
@@ -116,6 +118,8 @@ const CounterProductCard = memo(function CounterProductCard({ product, storeReas
   </button>;
 });
 
+const MAX_ITEM_QTY = 99;
+
 export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   open,
   onClose,
@@ -123,7 +127,8 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   onSuccess,
   existingOrderCount = 0,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n: uiI18n } = useTranslation();
+  const lang = uiI18n.resolvedLanguage || uiI18n.language || "vi";
   const { user } = useAuth();
   const { currentStore, storeOpenState } = useOrders();
   const effectiveStoreId = Number(user?.storeId || currentStore?.id || 0);
@@ -142,6 +147,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isCashCollected, setIsCashCollected] = useState<boolean>(true);
   const [cashTenderedInput, setCashTenderedInput] = useState<number>(0);
+  const [cashInputDirty, setCashInputDirty] = useState<boolean>(false);
   const [loyaltyKind, setLoyaltyKind] = useState<CounterLoyaltyLookupKind>('PHONE');
   const [loyaltyInput, setLoyaltyInput] = useState('');
   const [loyalty, setLoyalty] = useState<{ loyaltySubject: string; maskedAccount?: string; mode: 'TYPED' | 'QR' } | null>(null);
@@ -149,6 +155,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   const [pointsUsed, setPointsUsed] = useState(0);
   const [voucherInput, setVoucherInput] = useState('');
   const [voucherCode, setVoucherCode] = useState('');
+  const [voucherWarning, setVoucherWarning] = useState('');
   const [scanner, setScanner] = useState<'LOYALTY' | 'VOUCHER' | null>(null);
   const [identityBusy, setIdentityBusy] = useState(false);
   const [quoteBusy, setQuoteBusy] = useState(false);
@@ -168,7 +175,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   } | null>(null);
 
   const normalizeVoucherCode = (raw: string) =>
-    raw.trim().toUpperCase().replace(/^CLUCKY:V1:/, '').trim();
+    raw.trim().toUpperCase().replace(/^CLUCKY:(?:V1|P1):/, '').trim();
 
   // 3. Option Customization Modal state
   const [customizingProduct, setCustomizingProduct] = useState<PosProduct | null>(null);
@@ -196,7 +203,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
         if (!effectiveStoreId) throw new Error(t('business:posUi.noBranch'));
         const [productsData, combosData] = await Promise.all([
           catalogApi.listProducts({ storeId: effectiveStoreId, activeOnly: true }, controller.signal),
-          catalogApi.listCombos(true, controller.signal),
+          catalogApi.listCombos(true, controller.signal, effectiveStoreId),
         ]);
 
         if (!active) return;
@@ -214,54 +221,37 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
             ? (combosData as any).content
             : [];
 
-        // Chuyển đổi sản phẩm đơn từ backend
+        const lang = i18n.resolvedLanguage || i18n.language || "vi";
+
+        // Single products from backend
         if (rawProducts.length > 0) {
           rawProducts.forEach((p: any) => {
-            let category: PosProduct["category"] = "CHICKEN";
-            const nameLower = (p.name || "").toLowerCase();
-            const catNameLower = (p.categoryName || "").toLowerCase();
-
-            if (
-              p.categoryId === 2 ||
-              catNameLower.includes("burger") ||
-              catNameLower.includes("cơm") ||
-              nameLower.includes("burger") ||
-              nameLower.includes("cơm")
-            ) {
-              category = "BURGER_RICE";
-            } else if (
-              p.categoryId === 4 ||
-              p.categoryId === 5 ||
-              catNameLower.includes("nước") ||
-              catNameLower.includes("tráng miệng") ||
-              nameLower.includes("trà") ||
-              nameLower.includes("nước") ||
-              nameLower.includes("khoai tây")
-            ) {
-              category = "DESSERT_DRINK";
-            } else if (p.categoryId === 1 || catNameLower.includes("gà")) {
-              category = "CHICKEN";
-            }
+            const category = classifyPosProductCategory({
+              categoryId: p.categoryId,
+              categoryType: p.categoryType,
+              categoryNameNormalized: `${normalizeForBilingualSearch(p.categoryName)} ${normalizeForBilingualSearch(p.categoryNameI18n?.vi)} ${normalizeForBilingualSearch(p.categoryNameI18n?.en)}`.trim(),
+              nameNormalized: `${normalizeForBilingualSearch(p.name)} ${normalizeForBilingualSearch(p.nameI18n?.vi)} ${normalizeForBilingualSearch(p.nameI18n?.en)}`.trim(),
+            });
 
             convertedProducts.push({
               id: String(p.id),
-              name: p.name,
+              name: pickLocalized(p.nameI18n, p.name, lang),
               category,
               price: p.basePrice,
               image: p.imageUrl || '',
               inStock: !posUnavailableReason(p),
               unavailableReason: posUnavailableReason(p),
-              badge: p.isBestSeller ? "Bán chạy" : undefined,
-              description: p.description,
+              badge: p.isBestSeller ? t("business:counterPos.bestSellerBadge") : undefined,
+              description: pickLocalized(p.descriptionI18n, p.description, lang),
               optionGroups:
                 p.options && p.options.length > 0
                   ? p.options.map((opt: any) => ({
                       id: opt.id,
-                      name: opt.name,
+                      name: pickLocalized(opt.nameI18n, opt.name, lang),
                       required: opt.required,
                       choices: opt.choices.map((c: any) => ({
                         id: c.id,
-                        name: c.name,
+                        name: pickLocalized(c.nameI18n, c.name, lang),
                         extraPrice: c.priceAdjustment || 0,
                       })),
                     }))
@@ -270,23 +260,23 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
           });
         }
 
-        // Chuyển đổi Combo từ backend
+        // Combos from backend
         if (rawCombos.length > 0) {
           const availableProducts = new Set(convertedProducts.filter(product => product.inStock).map(product => product.id));
           rawCombos.forEach((c: any) => {
             const unavailableReason = posUnavailableReason(c) || (!c.items?.length || c.items.some((item: { productId: number }) => !availableProducts.has(String(item.productId))) ? 'comboUnavailable' : undefined);
             convertedProducts.push({
               id: `combo-${c.id}`,
-              name: c.name,
+              name: pickLocalized(c.nameI18n, c.name, lang),
               category: "COMBO",
               price: c.comboPrice,
               image: c.imageUrl || '',
               inStock: !unavailableReason,
               unavailableReason,
-              badge: "Combo Tiết Kiệm",
+              badge: t("business:counterPos.comboSaveBadge"),
               description:
-                c.description ||
-                c.items?.map((it: any) => `${it.quantity}x ${it.productName}`).join(" + "),
+                pickLocalized(c.descriptionI18n, c.description, lang) ||
+                c.items?.map((it: any) => `${it.quantity}x ${pickLocalized(it.productNameI18n, it.productName, lang)}`).join(" + "),
             });
           });
         }
@@ -304,7 +294,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       active = false;
       controller.abort();
     };
-  }, [open, user?.storeId, currentStore?.id, catalogRevision, t]);
+  }, [open, user?.storeId, currentStore?.id, catalogRevision, t, i18n.language]);
 
   // Switching admin routes unmounts the POS. Restore its unsent draft in the
   // same staff/store scope rather than clearing the basket on every open.
@@ -333,6 +323,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       setPaymentMethod(restored?.paymentMethod ?? "CASH");
       setIsCashCollected(restored?.isCashCollected ?? true);
       setCashTenderedInput(restored?.cashTenderedInput ?? 0);
+      setCashInputDirty(Boolean(restored && restored.cashTenderedInput > 0));
       setIsSubmitting(false);
       setLoyaltyInput(tabDraft?.loyaltyInput ?? '');
       setLoyaltyKind(tabDraft?.loyaltyKind ?? 'PHONE');
@@ -341,6 +332,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       setPointsUsed(0);
       setVoucherCode(tabDraft?.voucherCode ?? '');
       setVoucherInput(tabDraft?.voucherInput ?? '');
+      setVoucherWarning('');
       setScanner(null);
       setQuote(null);
       setQuoteError('');
@@ -393,6 +385,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       setPointsUsed(0);
       setVoucherInput('');
       setVoucherCode('');
+      setVoucherWarning('');
       setIdentityBusy(false);
       setQuoteBusy(false);
       setQuote(null);
@@ -407,6 +400,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
     optionsSummary: string,
     quantity: number,
   ) => {
+    const safeQty = Math.min(MAX_ITEM_QTY, Math.max(1, quantity));
     const extraPriceTotal = options.reduce((sum, opt) => sum + opt.extraPrice, 0);
     const unitPrice = product.price + extraPriceTotal;
     const cartItemId = `${product.id}-${options.map((o) => o.choiceId).sort().join("-") || "standard"}`;
@@ -415,7 +409,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       const existingIdx = prev.findIndex((item) => item.id === cartItemId);
       if (existingIdx > -1) {
         const next = [...prev];
-        const newQty = next[existingIdx].quantity + quantity;
+        const newQty = Math.min(MAX_ITEM_QTY, next[existingIdx].quantity + safeQty);
         next[existingIdx] = {
           ...next[existingIdx],
           quantity: newQty,
@@ -430,10 +424,10 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
           productId: product.id,
           name: product.name,
           unitPrice,
-          quantity,
+          quantity: safeQty,
           options,
           optionsSummary,
-          lineTotal: unitPrice * quantity,
+          lineTotal: unitPrice * safeQty,
           image: product.image,
         },
       ];
@@ -506,7 +500,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       prev
         .map((item) => {
           if (item.id !== cartItemId) return item;
-          const nextQty = item.quantity + delta;
+          const nextQty = Math.min(MAX_ITEM_QTY, item.quantity + delta);
           if (nextQty <= 0) return null;
           return {
             ...item,
@@ -577,12 +571,24 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   const pointsDiscount = Math.max(0, Number(activeQuote?.pointsAmount ?? 0));
   const maxRedeemablePoints = Math.max(0, Number(activeQuote?.maxRedeemablePoints ?? 0));
   const hasDiscount = voucherDiscount > 0 || tierDiscount > 0 || pointsDiscount > 0;
-  const effectiveCashTendered = cashTenderedInput >= totalAmount ? cashTenderedInput : totalAmount;
-  const effectiveCashChange = Math.max(0, effectiveCashTendered - totalAmount);
+  const roundedCashDue = roundCashTotal(totalAmount);
+  const isCashShort =
+    !noPayment &&
+    paymentMethod === "CASH" &&
+    isCashCollected &&
+    roundedCashDue > 0 &&
+    cashTenderedInput < roundedCashDue;
+  const effectiveCashTendered = cashTenderedInput;
+  const effectiveCashChange = Math.max(0, effectiveCashTendered - roundedCashDue);
 
   useEffect(() => {
-    setCashTenderedInput((prev) => (prev < totalAmount ? totalAmount : prev));
-  }, [totalAmount]);
+    if (roundedCashDue <= 0) {
+      setCashTenderedInput(0);
+      setCashInputDirty(false);
+    } else if (!cashInputDirty) {
+      setCashTenderedInput(roundedCashDue);
+    }
+  }, [roundedCashDue, cashInputDirty]);
 
   useEffect(() => {
     if (!open) return;
@@ -619,7 +625,18 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
     const timer = window.setTimeout(async () => {
       try {
         const response = await ordersApi.previewCounterOrder(pricedPayload, controller.signal);
-        if (live) setQuote({ key: quoteKey, value: response });
+        if (!live) return;
+        if (pricedPayload.voucherCode && !response.voucherValid) {
+          const reason = response.voucherMessage || t('business:counterLoyalty.voucherInvalidFallback');
+          setVoucherWarning(`${reason} ${t('business:counterLoyalty.voucherFallbackOriginalPrice')}`);
+          setVoucherCode('');
+          setQuote({ key: quoteKey, value: response });
+        } else {
+          if (pricedPayload.voucherCode && response.voucherValid) {
+            setVoucherWarning('');
+          }
+          setQuote({ key: quoteKey, value: response });
+        }
       } catch (error) {
         if (live) {
           setQuote(null);
@@ -659,12 +676,13 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
     if (submissionInFlight.current) return false;
     const mode = scanner;
     if (mode === 'VOUCHER') {
-      if (!/^CLUCKY:V1:CK1-[A-Z2-7]{12}-[A-Z2-7]{32}$/i.test(qrValue)) {
+      if (!/^CLUCKY:(?:V1:CK1|P1:CKP1)-[A-Z2-7]{12}-[A-Z2-7]{32}$/i.test(qrValue)) {
         message.error(t('business:counterLoyalty.wrongQrType'));
         return false;
       }
       setScanner(null);
       const normalized = normalizeVoucherCode(qrValue);
+      setVoucherWarning('');
       setVoucherInput(normalized);
       setVoucherCode(normalized);
       return true;
@@ -714,6 +732,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
 
   const updateVoucherInput = (value: string) => {
     setVoucherInput(value);
+    setVoucherWarning('');
     if (normalizeVoucherCode(value) !== voucherCode) {
       // Invalidate the QR proof as soon as the voucher text is changed.
       setScanProof(null);
@@ -725,6 +744,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
 
   const applyVoucherInput = () => {
     const normalized = normalizeVoucherCode(voucherInput);
+    setVoucherWarning('');
     setVoucherInput(normalized);
     if (normalized !== voucherCode) {
       setScanProof(null);
@@ -737,6 +757,14 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
   // Submit order handler
   const handleSubmit = async () => {
     if (cartItems.length === 0 || submissionInFlight.current || !storeOpenState.isOpen) return;
+    if (!retryableAttempt && isCashShort) {
+      message.error(
+        `${t("business:counterPayment.insufficientCashLabel")} ${t("business:counterPayment.shortAmount", {
+          amount: formatVnd(roundedCashDue - cashTenderedInput),
+        })}`,
+      );
+      return;
+    }
 
     submissionInFlight.current = true;
     setIsSubmitting(true);
@@ -854,7 +882,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
       }
     } catch (err: any) {
       message.error(t("business:staffactions.counterCreateFailed", {
-        detail: err?.response?.data?.message || err?.message || t("business:staffactions.unableToCreateOrder"),
+        detail: getErrorMessage(err),
       }));
     } finally {
       submissionInFlight.current = false;
@@ -905,11 +933,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
         return false;
       }
       if (deferredSearch.trim()) {
-        const q = deferredSearch.toLowerCase().trim();
-        return (
-          p.name.toLowerCase().includes(q) ||
-          (p.description || "").toLowerCase().includes(q)
-        );
+        return matchesBilingualSearch(deferredSearch, p.name, p.description || "");
       }
       return true;
     });
@@ -928,7 +952,11 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
               <span>{t('business:counterPos.windowTitle')}</span>
             </div>
             <span className={styles.posSubtitle}>
-              {currentStore?.name || user?.storeName || t("business:stafforderspage.branchFallback", { id: user?.storeId || 1 })}
+              {pickLocalized(currentStore?.nameI18n, currentStore?.name, lang) ||
+                user?.storeName ||
+                (effectiveStoreId > 0
+                  ? t("business:stafforderspage.branchFallback", { id: effectiveStoreId })
+                  : t("business:posUi.noBranch"))}
               {currentStore?.address ? ` · ${currentStore.address}` : ''}
             </span>
           </div>
@@ -1084,7 +1112,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                 onClick={() => setDiningOption("DINE_IN")}
               >
                 <Utensils size={18} />
-                <span>ĂN TẠI QUÁN</span>
+                <span>{t("business:counterPos.dineInBtn")}</span>
               </button>
 
               <button
@@ -1096,7 +1124,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                 onClick={() => setDiningOption("TAKE_AWAY")}
               >
                 <ShoppingBag size={18} />
-                <span>MANG VỀ</span>
+                <span>{t("business:counterPos.takeAwayBtn")}</span>
               </button>
             </div>}
 
@@ -1140,7 +1168,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                           type="button"
                           className={styles.qtyBtn}
                           onClick={() => handleUpdateQty(item.id, -1)}
-                          title="Giảm 1"
+                          title={t("business:counterPos.decreaseOne")}
                         >
                           <Minus size={14} />
                         </button>
@@ -1148,8 +1176,9 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                         <button
                           type="button"
                           className={styles.qtyBtn}
+                          disabled={item.quantity >= MAX_ITEM_QTY}
                           onClick={() => handleUpdateQty(item.id, 1)}
-                          title="Tăng 1"
+                          title={t("business:counterPos.increaseOne")}
                         >
                           <Plus size={14} />
                         </button>
@@ -1159,7 +1188,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                         type="button"
                         className={styles.deleteItemBtn}
                         onClick={() => handleRemoveItem(item.id)}
-                        title="Xóa món này khỏi giỏ"
+                        title={t("business:counterPos.removeItem")}
                       >
                         <Trash2 size={16} />
                       </button>
@@ -1188,7 +1217,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                   aria-pressed={paymentMethod === 'CASH'}
                   onClick={() => setPaymentMethod("CASH")}
                 >
-                  TIỀN MẶT
+                  {t("business:counterPos.cashBtn")}
                 </button>
                 <button
                   type="button"
@@ -1208,7 +1237,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                   aria-pressed={paymentMethod === 'SPLIT'}
                   onClick={() => setPaymentMethod("SPLIT")}
                 >
-                  KẾT HỢP
+                  {t("business:counterPos.splitBtn")}
                 </button>
               </div>)}
 
@@ -1223,26 +1252,47 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                     />
                     {t("business:counterPos.confirmCashAtCounter")}
                   </label>
-                  {isCashCollected && totalAmount > 0 && (
+                  {isCashCollected && roundedCashDue > 0 && (
                     <div className={styles.cashDetails}>
                       <label className={styles.cashAmountRow}>
                         <span>{t("business:counterPos.cashTenderedLabel")}</span>
-                        <input type="number" min={totalAmount} step={1000}
-                          value={cashTenderedInput || totalAmount}
-                          onChange={(event) => setCashTenderedInput(Number(event.target.value) || 0)} />
+                        <input
+                          type="number"
+                          min={roundedCashDue}
+                          step={1000}
+                          value={cashTenderedInput > 0 ? cashTenderedInput : ""}
+                          placeholder={String(roundedCashDue)}
+                          onChange={(event) => {
+                            setCashInputDirty(true);
+                            const raw = event.target.value;
+                            setCashTenderedInput(raw === "" ? 0 : Math.max(0, Number(raw) || 0));
+                          }}
+                        />
                       </label>
                       <div className={styles.cashPresetRow}>
-                        {[totalAmount, 100000, 200000, 500000]
-                          .filter((value, index, values) => value >= totalAmount && values.indexOf(value) === index)
+                        {[roundedCashDue, 100000, 200000, 500000]
+                          .filter((value, index, values) => value >= roundedCashDue && values.indexOf(value) === index)
                           .map(preset => (
                             <button key={preset} type="button"
                               className={`${styles.cashPresetBtn} ${effectiveCashTendered === preset ? styles.cashPresetBtnActive : ''}`}
-                              onClick={() => setCashTenderedInput(preset)}>
-                              {preset === totalAmount ? t("business:counterPos.exactCash") : formatVnd(preset)}
+                              onClick={() => {
+                                setCashInputDirty(true);
+                                setCashTenderedInput(preset);
+                              }}>
+                              {preset === roundedCashDue ? t("business:counterPos.exactCash") : formatVnd(preset)}
                             </button>
                           ))}
                       </div>
-                      {effectiveCashChange > 0 && (
+                      {isCashShort ? (
+                        <div role="alert" className={styles.loyaltyWarning}>
+                          {t("business:counterPayment.insufficientCashLabel")}{" "}
+                          <strong>
+                            {t("business:counterPayment.shortAmount", {
+                              amount: formatVnd(roundedCashDue - cashTenderedInput),
+                            })}
+                          </strong>
+                        </div>
+                      ) : effectiveCashChange > 0 && (
                         <div className={styles.cashChangeRow}>
                           <span>{t("business:counterPos.cashChangeLabel")}</span>
                           <strong>{formatVnd(effectiveCashChange)}</strong>
@@ -1347,11 +1397,29 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                 </div>
                 {voucherCode && <div className={styles.appliedVoucher}>
                   <span><Check size={14} /> {t('business:counterLoyalty.voucherAppliedShort')}</span>
-                  <button type="button" onClick={() => { setVoucherCode(''); setVoucherInput(''); }}>
+                  <button type="button" onClick={() => { setVoucherCode(''); setVoucherInput(''); setVoucherWarning(''); }}>
                     {t('business:counterLoyalty.removeVoucher')}
                   </button>
                 </div>}
+                {!voucherCode && voucherWarning && (
+                  <div role="alert" className={styles.loyaltyWarning} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span>{voucherWarning}</span>
+                    <button
+                      type="button"
+                      style={{ border: 0, background: 'transparent', color: '#8f1216', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer', flexShrink: 0 }}
+                      onClick={() => { setVoucherWarning(''); setVoucherInput(''); }}
+                    >
+                      {t('business:counterLoyalty.removeVoucher')}
+                    </button>
+                  </div>
+                )}
               </section>}
+
+              {step >= 3 && voucherWarning && step === 4 && (
+                <p role="alert" className={styles.loyaltyWarning}>
+                  {voucherWarning}
+                </p>
+              )}
 
               {step >= 3 && (quoteError || quoteBusy) && <p role={quoteError ? 'alert' : 'status'}
                 className={quoteError ? styles.loyaltyWarning : styles.loyaltyHint}>
@@ -1361,6 +1429,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
               {step === 2 && <input
                 type="text"
                 className={styles.noteInput}
+                maxLength={1000}
                 aria-label={t('business:counterPos.orderNotePlaceholder')}
                 placeholder={t('business:counterPos.orderNotePlaceholder')}
                 value={orderNote}
@@ -1396,7 +1465,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                 <div className={styles.summaryTotal}>
                   <span>{t('business:counterLoyalty.totalDue')}</span>
                   <span className={styles.totalNumber}>
-                    {activeQuote ? formatVnd(totalAmount) : t('business:counterLoyalty.awaitingQuote')}
+                    {quoteBusy && !activeQuote ? t('business:counterLoyalty.awaitingQuote') : formatVnd(totalAmount)}
                   </span>
                 </div>
                 {noPayment && <p role="status" className={styles.paymentHint}>{t('business:counterPayment.noPaymentCard')}</p>}
@@ -1411,7 +1480,13 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
             onClick={() => setStep((current) => Math.max(1, current - 1) as 1 | 2 | 3 | 4)}>{t('business:counterPos.back')}</button>}
           <span className={styles.navigationTotal}>
             {t(step < 3 ? 'business:counterPos.subtotal' : 'business:counterPos.total')}{' '}
-            <strong>{step < 3 ? formatVnd(subtotal) : activeQuote ? formatVnd(totalAmount) : t('business:counterLoyalty.awaitingQuote')}</strong>
+            <strong>
+              {step < 3
+                ? formatVnd(subtotal)
+                : quoteBusy && !activeQuote
+                  ? t('business:counterLoyalty.awaitingQuote')
+                  : formatVnd(totalAmount)}
+            </strong>
           </span>
           {step < 4 && <button type="button" className={styles.nextButton}
             disabled={!cartItems.length || !storeOpenState.isOpen}
@@ -1420,7 +1495,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
           </button>}
           {step === 4 && <button type="button"
             disabled={cartItems.length === 0 || isSubmitting || !storeOpenState.isOpen
-              || (!retryableAttempt && (!activeQuote || quoteBusy || !!quoteError))}
+              || (!retryableAttempt && (!activeQuote || quoteBusy || !!quoteError || isCashShort))}
             className={styles.submitOrderBtn} onClick={handleSubmit}>
             {!storeOpenState.isOpen ? <><Lock size={16} />{t('business:storeStatus.closedNowChip')}</>
               : isSubmitting ? <><Loader2 size={18} className="animate-spin" />{t('business:counterPos.creating')}</>
@@ -1450,7 +1525,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
             <div className={styles.optionModalWindow}>
               <div className={styles.optionHeader}>
                 <h3 className={styles.optionTitle}>
-                  Tùy chọn: {customizingProduct.name}
+                  {t("business:counterPos.optionsTitle", { name: customizingProduct.name })}
                 </h3>
                 <button
                   type="button"
@@ -1505,7 +1580,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                 {/* Chọn số lượng */}
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8 }}>
                   <span style={{ fontWeight: 700, fontSize: 13, color: "#4b443c" }}>
-                    Số lượng:
+                    {t("business:counterPos.quantityLabel")}
                   </span>
                   <div className={styles.qtyControls}>
                     <button
@@ -1519,7 +1594,8 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                     <button
                       type="button"
                       className={styles.qtyBtn}
-                      onClick={() => setCustomizingQty((q) => q + 1)}
+                      disabled={customizingQty >= MAX_ITEM_QTY}
+                      onClick={() => setCustomizingQty((q) => Math.min(MAX_ITEM_QTY, q + 1))}
                     >
                       <Plus size={14} />
                     </button>
@@ -1529,7 +1605,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
 
               <div className={styles.optionFooter}>
                 <div className={styles.optionFooterTotal}>
-                  <span className={styles.optionFooterLabel}>Thành tiền:</span>
+                  <span className={styles.optionFooterLabel}>{t("business:counterPos.lineTotalLabel")}</span>
                   <span className={styles.optionFooterAmount}>
                     {formatVnd(
                       (customizingProduct.price +
@@ -1548,7 +1624,7 @@ export const CounterOrderModal: React.FC<CounterOrderModalProps> = ({
                   className={styles.addOptionBtn}
                   onClick={handleConfirmCustomOptions}
                 >
-                  Thêm vào giỏ hàng
+                  {t("business:counterPos.addToCart")}
                 </button>
               </div>
             </div>

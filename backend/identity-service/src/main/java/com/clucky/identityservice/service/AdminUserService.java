@@ -37,6 +37,11 @@ public class AdminUserService {
 
     @Transactional(readOnly = true)
     public List<AdminUserResponse> listUsers(Role role, Long storeId, String keyword) {
+        return listUsers(role, storeId, keyword, 0, 100);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AdminUserResponse> listUsers(Role role, Long storeId, String keyword, int page, int size) {
         CurrentActor actor = CurrentActor.require();
         boolean admin = actor.role() == Role.ADMIN;
         if (!admin && actor.role() != Role.STORE_MANAGER) {
@@ -45,9 +50,13 @@ public class AdminUserService {
         if (!admin && (actor.storeId() == null || actor.storeId() <= 0)) {
             throw new ApiException(ErrorCode.FORBIDDEN);
         }
-        String normalizedKeyword = keyword == null || keyword.isBlank()
+        if (page < 0 || page > 1000 || size < 1 || size > 200 || (keyword != null && keyword.length() > 255)) {
+            throw new ApiException(ErrorCode.VALIDATION_ERROR);
+        }
+        String term = keyword == null ? "" : keyword.trim().toLowerCase(Locale.ROOT);
+        String normalizedKeyword = term.isEmpty()
                 ? null
-                : "%" + keyword.trim().toLowerCase(Locale.ROOT) + "%";
+                : "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
         Specification<User> specification = (root, query, builder) -> {
             List<Predicate> predicates = new ArrayList<>();
             if (role != null) {
@@ -66,13 +75,15 @@ public class AdminUserService {
             }
             if (normalizedKeyword != null) {
                 predicates.add(builder.or(
-                        builder.like(builder.lower(root.get("fullName")), normalizedKeyword),
-                        builder.like(builder.lower(root.get("email")), normalizedKeyword)
+                        builder.like(builder.lower(root.get("fullName")), normalizedKeyword, '!'),
+                        builder.like(builder.lower(root.get("email")), normalizedKeyword, '!'),
+                        builder.like(builder.lower(root.get("loginName")), normalizedKeyword, '!')
                 ));
             }
             return builder.and(predicates.toArray(Predicate[]::new));
         };
-        return users.findAll(specification, Sort.by(Sort.Direction.ASC, "id"))
+        return users.findAll(specification, PageRequest.of(page, size, Sort.by(Sort.Direction.ASC, "id")))
+                .getContent()
                 .stream()
                 .map(AdminUserService::toResponse)
                 .toList();
@@ -102,7 +113,7 @@ public class AdminUserService {
 
     private User changeStatus(Long userId, boolean locked, StatusChange request, boolean customerOnly) {
         CurrentActor actor = CurrentActor.require();
-        if (actor.role() != Role.ADMIN && actor.role() != Role.STORE_MANAGER) {
+        if (actor.role() != Role.ADMIN) {
             throw new ApiException(ErrorCode.FORBIDDEN);
         }
         jdbc.execute("SELECT pg_advisory_xact_lock(192615)");
@@ -111,14 +122,7 @@ public class AdminUserService {
         if (customerOnly && user.getRole() != Role.CUSTOMER) {
             throw new ApiException(ErrorCode.RESOURCE_NOT_FOUND);
         }
-        if (actor.role() == Role.ADMIN) {
-            if (locked && Objects.equals(actor.userId(), userId)) {
-                throw new ApiException(ErrorCode.FORBIDDEN);
-            }
-        } else if (actor.role() != Role.STORE_MANAGER
-                || actor.storeId() == null || actor.storeId() <= 0
-                || user.getRole() != Role.STAFF
-                || !Objects.equals(user.getStoreId(), actor.storeId())) {
+        if (locked && Objects.equals(actor.userId(), userId)) {
             throw new ApiException(ErrorCode.FORBIDDEN);
         }
 
@@ -151,7 +155,7 @@ public class AdminUserService {
         audit.record(actor.userId(), actor.role().name(), user.getStoreId(), BranchAccountService.sessionId(),
                 (customer ? "CUSTOMER_" : "ACCOUNT_") + (locked ? "LOCKED" : "UNLOCKED"), userId,
                 customer ? "Customer" : "Account", Map.of("beforeStatus", beforeStatus, "afterStatus", afterStatus,
-                        "reason", request == null ? "" : request.reason().trim(), "result", "SUCCESS"), null);
+                        "reason", request == null || request.reason() == null ? "" : request.reason().trim(), "result", "SUCCESS"), null);
         return user;
     }
 

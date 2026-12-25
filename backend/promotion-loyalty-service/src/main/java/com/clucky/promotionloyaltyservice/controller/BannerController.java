@@ -1,11 +1,18 @@
 package com.clucky.promotionloyaltyservice.controller;
 
+import com.clucky.promotionloyaltyservice.config.LocaleResolverHelper;
 import com.clucky.promotionloyaltyservice.dto.BannerRequest;
 import com.clucky.promotionloyaltyservice.dto.BannerResponse;
+import com.clucky.promotionloyaltyservice.dto.LocalizedText;
 import com.clucky.promotionloyaltyservice.service.BannerService;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Valid;
+import jakarta.validation.Validator;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -17,15 +24,24 @@ import org.springframework.web.multipart.MultipartFile;
 @RequestMapping("/api/promotions/banners")
 public class BannerController {
     private final BannerService bannerService;
+    private final Validator validator;
 
     public BannerController(BannerService bannerService) {
+        this(bannerService, null);
+    }
+
+    @Autowired
+    public BannerController(BannerService bannerService, Validator validator) {
         this.bannerService = bannerService;
+        this.validator = validator;
     }
 
     @GetMapping
     public ResponseEntity<List<BannerResponse>> getActiveBanners(
-            @RequestParam(name = "position", required = false) String position) {
-        return ResponseEntity.ok(bannerService.getActiveBanners(position));
+            @RequestParam(name = "position", required = false) String position,
+            @RequestParam(name = "lang", required = false) String lang,
+            @RequestHeader(value = "Accept-Language", required = false) String acceptLanguage) {
+        return ResponseEntity.ok(bannerService.getActiveBanners(position, LocaleResolverHelper.resolve(lang, acceptLanguage)));
     }
 
     @GetMapping("/admin")
@@ -33,22 +49,28 @@ public class BannerController {
     public ResponseEntity<List<BannerResponse>> getAdminBanners(
             @RequestParam(name = "position", required = false) String position,
             @RequestParam(name = "isActive", required = false) Boolean isActive,
-            @RequestParam(name = "keyword", required = false) String keyword) {
-        return ResponseEntity.ok(bannerService.getAdminBanners(position, isActive, keyword));
+            @RequestParam(name = "keyword", required = false) String keyword,
+            @RequestParam(name = "lang", required = false) String lang,
+            @RequestHeader(value = "Accept-Language", required = false) String acceptLanguage) {
+        return ResponseEntity.ok(bannerService.getAdminBanners(position, isActive, keyword, LocaleResolverHelper.resolve(lang, acceptLanguage)));
     }
 
     @GetMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<BannerResponse> getBannerById(@PathVariable("id") Long id) {
-        return ResponseEntity.ok(bannerService.getBannerById(id));
+    public ResponseEntity<BannerResponse> getBannerById(
+            @PathVariable("id") Long id,
+            @RequestParam(name = "lang", required = false) String lang,
+            @RequestHeader(value = "Accept-Language", required = false) String acceptLanguage) {
+        return ResponseEntity.ok(bannerService.getBannerById(id, LocaleResolverHelper.resolve(lang, acceptLanguage)));
     }
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<BannerResponse> createBanner(
             @RequestPart(value = "file", required = false) MultipartFile file,
-            @RequestPart(value = "data", required = false) BannerRequest data,
+            @Valid @RequestPart(value = "data", required = false) BannerRequest data,
             @RequestParam(value = "title", required = false) String title,
+            @RequestParam(value = "titleEn", required = false) String titleEn,
             @RequestParam(value = "linkUrl", required = false) String linkUrl,
             @RequestParam(value = "position", required = false) String position,
             @RequestParam(value = "displayOrder", required = false) Integer displayOrder,
@@ -57,20 +79,29 @@ public class BannerController {
             @RequestParam(value = "isActive", required = false) Boolean isActive,
             @RequestParam(value = "imageUrl", required = false) String imageUrl,
             @RequestParam(value = "imagePublicId", required = false) String imagePublicId) {
-        BannerRequest request = data != null
-                ? data
-                : new BannerRequest(
-                        title,
-                        linkUrl,
-                        position,
-                        displayOrder,
-                        startAt,
-                        endAt,
-                        isActive,
-                        null,
-                        null,
-                        imageUrl,
-                        imagePublicId);
+        BannerRequest request;
+        if (data != null) {
+            request = data;
+        } else {
+            request = new BannerRequest(
+                    LocalizedText.of(title, titleEn),
+                    linkUrl,
+                    position,
+                    displayOrder,
+                    startAt,
+                    endAt,
+                    isActive,
+                    null,
+                    null,
+                    imageUrl,
+                    imagePublicId);
+            if (validator != null) {
+                Set<ConstraintViolation<BannerRequest>> violations = validator.validate(request);
+                if (!violations.isEmpty()) {
+                    throw new ConstraintViolationException(violations);
+                }
+            }
+        }
         return ResponseEntity.status(HttpStatus.CREATED).body(bannerService.createBanner(request, file));
     }
 

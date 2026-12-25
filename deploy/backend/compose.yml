@@ -6,9 +6,13 @@ x-logging: &logging
 
 x-environment: &environment
   SERVER_PORT: "8080"
-  SPRING_PROFILES_ACTIVE: prod
+  SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-prod}
   CONFIG_SERVER_URL: http://config-server:8888
-  EUREKA_URL: http://discovery-server:8761/eureka/
+  CONFIG_SERVER_USERNAME: ${CONFIG_SERVER_USERNAME:-}
+  CONFIG_SERVER_PASSWORD: ${CONFIG_SERVER_PASSWORD:-}
+  EUREKA_URL: ${EUREKA_URL:-http://discovery-server:8761/eureka/}
+  EUREKA_USERNAME: ${EUREKA_USERNAME:-}
+  EUREKA_PASSWORD: ${EUREKA_PASSWORD:-}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
   POSTGRES_USER: ${POSTGRES_USER:-clucky}
@@ -16,10 +20,19 @@ x-environment: &environment
   DB_NAME: ${DB_NAME:-clucky}
   REDIS_HOST: redis
   REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
   KAFKA_BOOTSTRAP_SERVERS: kafka:9092
   JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
   JWT_ISSUER: ${JWT_ISSUER:-clucky-identity}
   JWT_AUDIENCE: ${JWT_AUDIENCE:-clucky-api}
+  INTERNAL_HMAC_SECRET: ${INTERNAL_HMAC_SECRET:-}
+  INTERNAL_HMAC_SECRET_PREVIOUS: ${INTERNAL_HMAC_SECRET_PREVIOUS:-}
+  OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:-}
+  OTP_HMAC_SECRET_PREVIOUS: ${OTP_HMAC_SECRET_PREVIOUS:-}
+  LOYALTY_CONTACT_HMAC_KEY: ${LOYALTY_CONTACT_HMAC_KEY:-}
+  LOYALTY_CONTACT_HMAC_KEY_PREVIOUS: ${LOYALTY_CONTACT_HMAC_KEY_PREVIOUS:-}
+  EMAIL_ENC_KEY: ${EMAIL_ENC_KEY:-}
+  EMAIL_ENC_KEY_PREVIOUS: ${EMAIL_ENC_KEY_PREVIOUS:-}
   API_DOCS_ENABLED: "false"
 
 x-java: &java
@@ -44,9 +57,11 @@ x-java: &java
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     restart: unless-stopped
     mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-clucky}
@@ -64,12 +79,16 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
-    command: [redis-server, --appendonly, 'yes', --maxmemory, 192mb, --maxmemory-policy, noeviction]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command: [sh, -c, 'exec redis-server --appendonly yes --maxmemory 192mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
     volumes:
       - redis-data:/data
     healthcheck:
-      test: [CMD, redis-cli, ping]
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
       interval: 10s
       timeout: 5s
       retries: 12
@@ -78,6 +97,8 @@ services:
     image: apache/kafka:3.9.0
     restart: unless-stopped
     mem_limit: 768m
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
     environment:
       KAFKA_NODE_ID: "1"
@@ -106,10 +127,14 @@ services:
     image: clucky-config-server:${IMAGE_TAG:?IMAGE_TAG is required}
     restart: unless-stopped
     mem_limit: 384m
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
     environment:
       SERVER_PORT: "8888"
       CONFIG_SERVER_NATIVE_SEARCH_LOCATIONS: file:/config-repo
+      CONFIG_SERVER_USERNAME: ${CONFIG_SERVER_USERNAME:-}
+      CONFIG_SERVER_PASSWORD: ${CONFIG_SERVER_PASSWORD:-}
     volumes:
       - ./config-repo:/config-repo:ro
     depends_on:
@@ -124,9 +149,13 @@ services:
     image: clucky-discovery-server:${IMAGE_TAG:?IMAGE_TAG is required}
     restart: unless-stopped
     mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
     environment:
       SERVER_PORT: "8761"
+      EUREKA_USERNAME: ${EUREKA_USERNAME:-}
+      EUREKA_PASSWORD: ${EUREKA_PASSWORD:-}
     depends_on:
       config-server:
         condition: service_healthy
@@ -194,7 +223,7 @@ services:
     image: clucky-shipping-service:${IMAGE_TAG:?IMAGE_TAG is required}
     environment:
       <<: *environment
-      SHIPPING_MOCK_ENABLED: ${SHIPPING_MOCK_ENABLED:-true}
+      SHIPPING_MOCK_ENABLED: ${SHIPPING_MOCK_ENABLED:-false}
       MAPBOX_DIRECTIONS_TOKEN: ${MAPBOX_DIRECTIONS_TOKEN:-${MAPBOX_GEOCODING_TOKEN:-${NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN:-}}}
 
   notification-service:
@@ -219,11 +248,55 @@ services:
     <<: *java
     image: clucky-audit-service:${IMAGE_TAG:?IMAGE_TAG is required}
 
+  ai-assistant-service:
+    image: clucky-ai-assistant-service:${IMAGE_TAG:?IMAGE_TAG is required}
+    restart: unless-stopped
+    init: true
+    mem_limit: 320m
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    environment:
+      SERVER_PORT: "8080"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-clucky}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_NAME: ${DB_NAME:-clucky}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      JWT_ISSUER: ${JWT_ISSUER:-clucky-identity}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-clucky-api}
+      CATALOG_SERVICE_URL: http://catalog-store-service:8080
+      REVIEW_REPORT_SERVICE_URL: http://review-report-service:8080
+      PROMOTION_SERVICE_URL: http://promotion-loyalty-service:8080
+      CART_ORDER_SERVICE_URL: http://cart-order-service:8080
+      IDENTITY_SERVICE_URL: http://identity-service:8080
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash-lite}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(''http://127.0.0.1:8080/api/assistant/health'', timeout=3)"']
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 10
+
   api-gateway:
     <<: *java
     image: clucky-api-gateway:${IMAGE_TAG:?IMAGE_TAG is required}
     environment:
       <<: *environment
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.16.0.0/12}
       FRONTEND_CUSTOMER_URL: ${FRONTEND_CUSTOMER_URL:?FRONTEND_CUSTOMER_URL is required}
       FRONTEND_ADMIN_URL: ${FRONTEND_ADMIN_URL:?FRONTEND_ADMIN_URL is required}
     ports:

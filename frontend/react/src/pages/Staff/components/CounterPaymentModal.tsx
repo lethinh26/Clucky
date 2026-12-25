@@ -17,6 +17,7 @@ import type { PaymentMethod, StaffOrder } from "../../../mocks/mockStaffOrders";
 import styles from "./counter-payment.module.css";
 import { getErrorMessage, ordersApi, paymentsApi, type BackendOrder, type CounterSepaySession } from "../../../lib/api";
 import { buildVietQrUrl } from "../../../lib/vietqr";
+import { canReopenCounterSepay, initialSplitCash, roundCashTotal } from "../../../lib/counter-payment-utils";
 import { CodEvidencePanel } from "../../Orders/components/CodEvidencePanel";
 
 interface CounterPaymentModalProps {
@@ -37,7 +38,7 @@ interface CounterPaymentModalProps {
 }
 
 const formatVnd = (val: number) => {
-  return new Intl.NumberFormat("vi-VN").format(val) + " đ";
+  return `${new Intl.NumberFormat(i18n.language?.startsWith("en") ? "en-US" : "vi-VN").format(val)} ${i18n.t("common:currency")}`;
 };
 
 
@@ -60,6 +61,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
 
   // Tab 3: SPLIT state
   const [splitCash, setSplitCash] = useState<number>(0);
+  const [clock, setClock] = useState<number>(() => Date.now());
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isChangingMethod, setIsChangingMethod] = useState(false);
   const changeMethodRequestRef = useRef(0);
@@ -91,6 +93,13 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
   const orderPaymentMethod = order?.paymentMethod;
   const isWebCod = order?.orderSource === "WEB" && order.paymentMethod === "COD";
   const isWebBank = order?.orderSource === "WEB" && order.paymentMethod === "BANK_TRANSFER";
+
+  useEffect(() => {
+    if (!open || sepaySession?.status !== "PENDING") return;
+    setClock(Date.now());
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, sepaySession?.status, sepaySession?.expiresAt]);
 
   useEffect(() => {
     setSepaySession(null); setBankError(""); setCreateError(""); setQrFailed(false);
@@ -173,17 +182,20 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
   useEffect(() => {
     if (open && orderId) {
       const total = orderTotal || 0;
+      const roundedCash = roundCashTotal(total);
       setActiveTab(orderPaymentMethod === "SPLIT" ? "SPLIT" : orderPaymentMethod === "BANK_TRANSFER" ? "BANK_TRANSFER" : "CASH");
-      setCashTendered(total);
-      setSplitCash(Math.floor(total / 2));
+      setCashTendered(roundedCash);
+      setSplitCash(initialSplitCash(total));
+      setClock(Date.now());
     }
   }, [open, orderId, orderTotal, orderPaymentMethod]);
 
   const totalDue = order?.total || 0;
+  const roundedCashDue = roundCashTotal(totalDue);
 
-  // CASH calculations
-  const cashChange = Math.max(0, cashTendered - totalDue);
-  const isCashSufficient = cashTendered >= totalDue;
+  // CASH calculations (aligned with backend HALF_UP 1,000 VND rounding; < 500 stays unrounded)
+  const cashChange = Math.max(0, cashTendered - roundedCashDue);
+  const isCashSufficient = cashTendered >= roundedCashDue;
 
   // Server atomically binds the cash portion and bank remainder for SPLIT.
   const splitBank = Math.max(0, totalDue - splitCash);
@@ -198,18 +210,29 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
     && (activeTab === 'SPLIT' ? sessionBankAmount === splitBank : sessionBankAmount === totalDue);
   const canTransfer = transferSessionMatches && sepaySession?.status === 'PENDING'
     && sepaySession.canTransfer && Number.isSafeInteger(bankAmountDue) && bankAmountDue > 0
-    && Boolean(sepaySession.expiresAt && Date.parse(sepaySession.expiresAt) > Date.now());
+    && Boolean(sepaySession.expiresAt && Date.parse(sepaySession.expiresAt) > clock);
+  const canReopen = canReopenCounterSepay({
+    orderSource: order?.orderSource,
+    paymentStatus: order?.paymentStatus,
+    session: sepaySession,
+    nowMs: clock,
+  });
   const transferQr = useMemo(() => canTransfer && !createError
     ? buildVietQrUrl(bankInfo, bankAmountDue, reference) : null,
     [canTransfer, createError, bankInfo, bankAmountDue, reference]);
 
-  async function createSePay(cashOverride?: number) {
+  async function createSePay(cashOverride?: number, forceReopen = false) {
     if (!order || isWebBank || order.orderSource !== 'COUNTER'
         || bankCreating || totalDue <= 0 || !Number.isSafeInteger(totalDue)) return;
-    const method = cashOverride === undefined ? activeTab : 'BANK_TRANSFER';
+    const method = cashOverride === 0 ? 'BANK_TRANSFER' : activeTab;
     const cashAmount = cashOverride ?? (activeTab === 'SPLIT' ? splitCash : 0);
+    const bankAmount = totalDue - cashAmount;
+    if (forceReopen) {
+      knownSessionRef.current = null;
+      transferAttemptRef.current = { orderId: order.id, cashAmount, key: crypto.randomUUID() };
+    }
     if (!['BANK_TRANSFER', 'SPLIT'].includes(method) || knownSessionRef.current
-        || (method === 'SPLIT' && (!Number.isSafeInteger(cashAmount) || cashAmount <= 0 || splitBank <= 0))) return;
+        || (method === 'SPLIT' && (!Number.isSafeInteger(cashAmount) || cashAmount <= 0 || bankAmount <= 0))) return;
     const previous = transferAttemptRef.current;
     if (!previous || previous.orderId !== order.id || previous.cashAmount !== cashAmount) {
       transferAttemptRef.current = { orderId: order.id, cashAmount, key: crypto.randomUUID() };
@@ -229,6 +252,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
       }
       knownSessionRef.current = session;
       setSepaySession(session);
+      setClock(Date.now());
       setBankError('');
       setQrFailed(false);
     } catch (error) {
@@ -250,23 +274,23 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
   const quickBills = useMemo(() => {
     if (!order) return [];
     const list: { label: string; value: number }[] = [];
-    list.push({ label: "Đủ tiền: " + formatVnd(totalDue), value: totalDue });
+    list.push({ label: t("business:counterPayment.exactAmount", { amount: formatVnd(roundedCashDue) }), value: roundedCashDue });
 
     const presets = [50000, 100000, 200000, 500000];
     presets.forEach((val) => {
-      if (val >= totalDue && val !== totalDue) {
+      if (val >= roundedCashDue && val !== roundedCashDue) {
         list.push({ label: formatVnd(val), value: val });
       }
     });
 
     // In case totalDue is large (e.g. 520k)
-    if (totalDue > 500000) {
-      list.push({ label: formatVnd(Math.ceil(totalDue / 100000) * 100000), value: Math.ceil(totalDue / 100000) * 100000 });
+    if (roundedCashDue > 500000) {
+      list.push({ label: formatVnd(Math.ceil(roundedCashDue / 100000) * 100000), value: Math.ceil(roundedCashDue / 100000) * 100000 });
       list.push({ label: formatVnd(1000000), value: 1000000 });
     }
 
     return list;
-  }, [totalDue, order]);
+  }, [order, roundedCashDue, t]);
 
   if (!open || !order) return null;
 
@@ -274,7 +298,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedText(label);
-      message.success("Đã sao chép " + label);
+      message.success(t("business:counterPayment.copiedLabel", { label }));
       setTimeout(() => setCopiedText(""), 2000);
     } catch (failure) { message.error(getErrorMessage(failure)); }
   };
@@ -319,7 +343,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
   const formattedQueue = `#${String(order.queueNumber).padStart(3, "0")}`;
 
   return (
-    <div className={styles.modalOverlay} role="dialog" aria-modal="true" aria-label="Thu tiền quầy">
+    <div className={styles.modalOverlay} role="dialog" aria-modal="true" aria-label={t("business:counterPayment.dialogAria")}>
       <div className={styles.modalWindow}>
         {/* Header */}
         <div className={styles.modalHeader}>
@@ -332,20 +356,20 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
               </span>
             </div>
             <span style={{ fontSize: 13, color: "#6b6259" }}>
-              Khách hàng: <strong>{order.customerName || "Khách vãng lai"}</strong>
+              {t("business:counterPayment.customerLabel")} <strong>{order.customerName || t("business:counterPayment.walkInCustomer")}</strong>
             </span>
           </div>
 
           <div style={{ display: "flex", alignItems: "center" }}>
             <div className={styles.headerTotalDue}>
-              <div className={styles.dueLabel}>Tổng tiền cần thu</div>
+              <div className={styles.dueLabel}>{t("business:counterPayment.amountDueLabel")}</div>
               <div className={styles.dueAmount}>{formatVnd(totalDue)}</div>
             </div>
             <button
               type="button"
               className={styles.closeBtn}
               onClick={onClose}
-              aria-label="Đóng"
+              aria-label={t("common:close")}
             >
               <X size={18} />
             </button>
@@ -365,7 +389,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
             onClick={() => void changeMethod('CASH')}
           >
             <Wallet size={16} />
-            <span>Tiền mặt (CASH)</span>
+            <span>{t("business:counterPayment.cashTab")}</span>
           </button>
 
           <button
@@ -397,7 +421,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
             onClick={() => { if (!sepaySession) void changeMethod('SPLIT'); else setActiveTab('SPLIT'); }}
           >
             <Layers size={16} />
-            <span>Kết hợp (SPLIT)</span>
+            <span>{t("business:counterPayment.splitTab")}</span>
           </button>
         </div>
 
@@ -409,12 +433,11 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
 
         {/* Modal Body */}
         <div className={styles.modalBody}>
-          {/* TAB 1: TIỀN MẶT */}
           {activeTab === "CASH" && (
             <div className={styles.cashSection}>
               <div className={styles.fieldLabel}>
                 <Wallet size={16} color="#8f1216" />
-                <span>Số tiền khách đưa (VND):</span>
+                <span>{t("business:counterPayment.cashTenderedLabel")}</span>
               </div>
 
               <div className={styles.cashInputWrapper}>
@@ -429,13 +452,12 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
                   }}
                   autoFocus
                 />
-                <span className={styles.currencyUnit}>đ</span>
+                <span className={styles.currencyUnit}>{t("common:currency")}</span>
               </div>
 
-              {/* Nút chọn nhanh tiền chẵn */}
               <div>
                 <span style={{ fontSize: 12, fontWeight: 700, color: "#6b6259", marginBottom: 6, display: "block" }}>
-                  Gợi ý mệnh giá tiền nhanh:
+                  {t("business:counterPayment.quickDenominations")}
                 </span>
                 <div className={styles.quickCashGrid}>
                   {quickBills.map((bill, idx) => (
@@ -453,12 +475,11 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
                 </div>
               </div>
 
-              {/* Box hiển thị tiền thối tự động */}
               {isCashSufficient ? (
                 <div className={styles.changeResultBox}>
                   <div className={styles.changeLabel}>
                     <CheckCircle2 size={20} />
-                    <span>Tiền thối lại khách:</span>
+                    <span>{t("business:counterPayment.changeLabel")}</span>
                   </div>
                   <div className={styles.changeAmount}>
                     {formatVnd(cashChange)}
@@ -468,10 +489,10 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
                 <div className={styles.shortageBox}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
                     <AlertTriangle size={18} />
-                    <span>Khách đưa chưa đủ tiền:</span>
+                    <span>{t("business:counterPayment.insufficientCashLabel")}</span>
                   </div>
                   <strong style={{ fontSize: 18 }}>
-                    Thiếu {formatVnd(totalDue - cashTendered)}
+                    {t("business:counterPayment.shortAmount", { amount: formatVnd(Math.max(0, roundedCashDue - cashTendered)) })}
                   </strong>
                 </div>
               )}
@@ -506,7 +527,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
                 <div className={styles.qrImageFrame}>
                   <img
                     src={transferQr}
-                    alt="Mã VietQR Thanh Toán"
+                    alt={t("business:counterPayment.vietQrAlt")}
                     className={styles.qrImg}
                     onError={() => setQrFailed(true)}
                   />
@@ -514,43 +535,43 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
 
                 <div className={styles.bankDetails}>
                   <div className={styles.bankDetailRow}>
-                    <span className={styles.bankDetailLabel}>Ngân hàng thụ hưởng</span>
+                    <span className={styles.bankDetailLabel}>{t("business:counterPayment.bankNameLabel")}</span>
                     <span className={styles.bankDetailValue}>{bankInfo?.bankName}</span>
                     <span>{bankInfo?.accountName}</span>
                   </div>
 
                   <div className={styles.bankDetailRow}>
-                    <span className={styles.bankDetailLabel}>Số tài khoản quán</span>
+                    <span className={styles.bankDetailLabel}>{t("business:counterPayment.accountNumberLabel")}</span>
                     <div className={styles.bankDetailValue}>
                       <span>{bankInfo?.accountNo}</span>
                       <button
                         type="button"
                         className={styles.copyBtn}
                         aria-label={t("business:financeModal.copyAccount")}
-                        onClick={() => handleCopy(bankInfo?.accountNo ?? "", "STK")}
+                        onClick={() => handleCopy(bankInfo?.accountNo ?? "", t("business:counterPayment.accountNoKey"))}
                       >
-                        {copiedText === "STK" ? <Check size={14} color="#1e7a46" /> : <Copy size={14} />}
+                        {copiedText === t("business:counterPayment.accountNoKey") ? <Check size={14} color="#1e7a46" /> : <Copy size={14} />}
                       </button>
                     </div>
                   </div>
 
                   <div className={styles.bankDetailRow}>
-                    <span className={styles.bankDetailLabel}>Nội dung chuyển khoản</span>
+                    <span className={styles.bankDetailLabel}>{t("business:counterPayment.transferContentLabel")}</span>
                     <div className={styles.bankDetailValue}>
                       <span style={{ color: "#8f1216" }}>{reference}</span>
                       <button
                         type="button"
                         className={styles.copyBtn}
                         aria-label={t("business:financeModal.copyTransferReference")}
-                        onClick={() => handleCopy(reference, "Nội dung")}
+                        onClick={() => handleCopy(reference, t("business:counterPayment.transferContentKey"))}
                       >
-                        {copiedText === "Nội dung" ? <Check size={14} color="#1e7a46" /> : <Copy size={14} />}
+                        {copiedText === t("business:counterPayment.transferContentKey") ? <Check size={14} color="#1e7a46" /> : <Copy size={14} />}
                       </button>
                     </div>
                   </div>
 
                   <div className={styles.bankDetailRow}>
-                    <span className={styles.bankDetailLabel}>Số tiền chuyển</span>
+                    <span className={styles.bankDetailLabel}>{t("business:counterPayment.transferAmountLabel")}</span>
                     <span style={{ fontSize: 16, fontWeight: 800, color: "#1e7a46" }}>
                       {formatVnd(bankAmountDue)}
                     </span>
@@ -566,6 +587,16 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
                     received: formatVnd(Number(sepaySession.receivedAmount)), missing: formatVnd(bankAmountDue),
                   })}` : ''}
               </p>
+              {canReopen && (
+                <button
+                  type="button"
+                  className={styles.confirmButton}
+                  disabled={bankCreating}
+                  onClick={() => void createSePay(0, true)}
+                >
+                  {t(bankCreating ? 'business:counterPayment.sepayBusy' : 'business:counterPayment.sepayLockCreate')}
+                </button>
+              )}
             </div>
           )}
 
@@ -634,6 +665,16 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
               <p role="status" className={styles.manualSection}>
                 {t('business:counterPayment.sepayNoManualSplit')}
               </p>
+              {canReopen && (
+                <button
+                  type="button"
+                  className={styles.confirmButton}
+                  disabled={bankCreating || !Number.isSafeInteger(splitCash) || splitCash <= 0 || splitBank <= 0}
+                  onClick={() => void createSePay(splitCash, true)}
+                >
+                  {t(bankCreating ? 'business:counterPayment.sepayBusy' : 'business:counterPayment.sepayLockCreate')}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -642,7 +683,7 @@ export const CounterPaymentModal: React.FC<CounterPaymentModalProps> = ({
         <div className={styles.modalFooter}>
           <div className={styles.footerHint}>
             {activeTab === "CASH" && (
-              <span>Thu tiền mặt trực tiếp và trả lại tiền thừa cho khách</span>
+              <span>{t("business:counterPayment.cashFooterHint")}</span>
             )}
             {activeTab === "BANK_TRANSFER" && (
               <span>{t('business:counterPayment.sepayAwaitWebhook')}</span>

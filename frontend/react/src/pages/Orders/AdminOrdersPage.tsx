@@ -15,6 +15,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { message } from "../../components/feedback";
 import { useLocaleTools } from "../../i18n/hooks";
+import { pickLocalized } from "../../lib/bilingual";
 import { OrderStatusBadge } from "../../components/ui/OrderStatusBadge";
 import { orderStatusKeys } from "../../components/ui/OrderProgress";
 import { adminFinance, orderForAdmin, type OrderQuery } from "../../lib/admin-finance";
@@ -160,7 +161,7 @@ export function AdminOrdersPage() {
     },
     { title: t("business:promotionUi.order"), width: 220, render: (_: unknown, order: AdminOrder) => <div className="order-cell"><Button type="link" onClick={() => openDetail(order.id)}>{order.orderCode}</Button><small>{orderDate(order.createdAt, locale)}</small></div> },
     { title: t("admin:nav.customers"), width: 175, render: (_: unknown, order: AdminOrder) => <div className="order-cell"><strong>{order.customerName}</strong><small>{order.customerPhone || t("admin:ui.noPhoneNumberProvided")}</small></div> },
-    { title: t("admin:ui.branchFulfillment"), width: 220, render: (_: unknown, order: AdminOrder) => <div className="order-cell"><span>{stores.find(store => store.id === Number(order.storeId))?.name || order.storeName}</span><small>{order.orderType === 'DELIVERY' ? i18n.t("shipping:ui.delivery") : order.diningOption === 'DINE_IN' ? i18n.t("shipping:ui.dineInCustomerCollectsAtTheCounter2") : order.diningOption === 'TAKE_AWAY' || order.orderSource === 'WEB' ? i18n.t("shipping:ui.takeAway") : i18n.t("shipping:ui.storePickup")}</small></div> },
+    { title: t("admin:ui.branchFulfillment"), width: 220, render: (_: unknown, order: AdminOrder) => { const st = stores.find(store => store.id === Number(order.storeId)); return <div className="order-cell"><span>{st ? pickLocalized(st.nameI18n, st.name, locale) : order.storeName}</span><small>{order.orderType === 'DELIVERY' ? i18n.t("shipping:ui.delivery") : order.diningOption === 'DINE_IN' ? i18n.t("shipping:ui.dineInCustomerCollectsAtTheCounter2") : order.diningOption === 'TAKE_AWAY' || order.orderSource === 'WEB' ? i18n.t("shipping:ui.takeAway") : i18n.t("shipping:ui.storePickup")}</small></div>; } },
     { title: t("accounts:status"), width: 155, render: (_: unknown, order: AdminOrder) => <OrderStatusBadge status={order.status} /> },
     { title: t("business:cart.checkout"), width: 185, render: (_: unknown, order: AdminOrder) => {
       const paymentState = displayPaymentStatus(order);
@@ -215,6 +216,7 @@ export function AdminOrdersPage() {
             type="date"
             aria-label={t("business:dateFilter.pickDateAria")}
             value={query.date || ""}
+            max={todayVn}
             onChange={e =>
               setQuery(current => ({
                 ...current,
@@ -228,6 +230,7 @@ export function AdminOrdersPage() {
             type="button"
             className="admin-orders-date-step-btn"
             title={t("business:dateFilter.nextDay")}
+            disabled={!query.date || query.date >= todayVn}
             onClick={() =>
               setQuery(current => ({
                 ...current,
@@ -314,7 +317,7 @@ export function AdminOrdersPage() {
         }}
       />
       <Select aria-label={t("business:orderspage.filterStores")} placeholder={t("business:stores.allStores")} allowClear showSearch optionFilterProp="label" value={query.storeId}
-        options={stores.map(store => ({ value: store.id, label: store.name }))} onChange={storeId => setQuery(current => ({ ...current, page: 0, storeId }))} />
+        options={stores.map(store => ({ value: store.id, label: pickLocalized(store.nameI18n, store.name, locale) }))} onChange={storeId => setQuery(current => ({ ...current, page: 0, storeId }))} />
       <Select aria-label={t("admin:ui.filterOrderStatus")} placeholder={t("business:paymentspage.allStatuses")} allowClear value={query.status}
         options={["PENDING_PAYMENT", "CONFIRMED", "PREPARING", "READY", "SHIPPING", "COMPLETED", "DELIVERY_FAILED", "CANCELLED"].map(status => ({ value: status, label: t(orderStatusKeys[status as AdminOrder["status"]]) }))}
         onChange={status => setQuery(current => ({ ...current, page: 0, status }))} />
@@ -401,7 +404,7 @@ export function AdminOrdersPage() {
     </div>
     {selectedId !== null && <AdminOrderDrawer key={`order-details:${selectedId}`} order={selected} refund={refund} loading={detailLoading} error={detailError} refundError={refundError}
       covered={financeId !== null}
-      storeName={stores.find(store => store.id === selected?.storeId)?.name} onClose={() => { setSelectedId(null); refresh(); }}
+      storeName={(() => { const st = stores.find(store => store.id === selected?.storeId); return st ? pickLocalized(st.nameI18n, st.name, locale) : undefined; })()} onClose={() => { setSelectedId(null); refresh(); }}
       onFinance={() => setFinanceId(Number(selectedId))} onChanged={refresh} />}
     {financeId !== null && <FinanceModal key={`order-finance:${financeId}`} orderId={financeId} stores={stores} onClose={() => { setFinanceId(null); refresh(); }} onChanged={refresh} />}
   </div>;

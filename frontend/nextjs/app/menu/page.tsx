@@ -1,15 +1,18 @@
 'use client';
 import { useFeedback } from "@/components/feedback";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 
 
 import React, { useState, useMemo, useEffect, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import Link from '@/components/ui-loader/navigation-link';
+import { useNavigationRouter as useRouter } from '@/components/ui-loader/use-navigation-router';
 import { ProductCard } from '@/components/product-card';
 import { CategoryIcon } from '@/components/category-icon';
 import { StyledSelect } from '@/components/styled-select';
-import { catalogApi, getErrorMessage, type CategoryItem, type ProductItem, type StoreItem } from '@/lib/api';
+import { catalogApi, getErrorMessage, request, type CategoryItem, type ProductItem, type StoreItem } from '@/lib/api';
+import { getBrowserLocale } from '@/lib/i18n/locale';
+import { matchesBilingualSearch, pickLocalized, type LocalizedText } from '@/lib/bilingual';
 import {
   Search,
   X,
@@ -19,10 +22,13 @@ import {
   Sparkles,
   ChevronLeft,
   ChevronRight,
+  Store,
 } from 'lucide-react';
 
 function MenuContent() {
   const t = useTranslations();
+  const locale = useLocale();
+  const router = useRouter();
   const searchParams = useSearchParams();
   const initialCategory = Number(searchParams.get('cat')) || 0;
   const storeIdParam = searchParams.get('storeId');
@@ -34,7 +40,8 @@ function MenuContent() {
 
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [currentStore, setCurrentStore] = useState<StoreItem | null>(null);
-  const [categories, setCategories] = useState<{ id: number; name: string; messageKey?: string }[]>([
+  const [openStores, setOpenStores] = useState<StoreItem[]>([]);
+  const [categories, setCategories] = useState<{ id: number; name: string; nameI18n?: LocalizedText | null; messageKey?: string }[]>([
     { id: 0, name: 'All', messageKey: 'menu.categories.all' },
   ]);
   const [loading, setLoading] = useState(true);
@@ -49,6 +56,24 @@ function MenuContent() {
 
   useEffect(() => {
     let active = true;
+    const reqLocale = getBrowserLocale();
+    request<StoreItem[]>(`/api/stores?activeOnly=true&lang=${encodeURIComponent(reqLocale)}`)
+      .then((data) => {
+        if (!active || !Array.isArray(data)) return;
+        const available = data
+          .filter((s) => s.status === 'OPEN')
+          .sort((a, b) => Number(b.isOpenNow !== false) - Number(a.isOpenNow !== false));
+        setOpenStores(available);
+      })
+      .catch(() => {
+        if (active) setOpenStores([]);
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const reqLocale = getBrowserLocale();
     const fetchCatalog = async () => {
       setLoading(true);
       setLoadError(null);
@@ -62,16 +87,16 @@ function MenuContent() {
 
       try {
         const [liveProds, liveCats, storeDetail] = await Promise.all([
-          catalogApi.getProducts({ storeId, activeOnly: true }),
-          catalogApi.getCategories(true),
-          storeId ? catalogApi.getStoreById(storeId).catch(() => null) : Promise.resolve(null),
+          catalogApi.getProducts({ storeId, activeOnly: true, lang: reqLocale }),
+          catalogApi.getCategories(true, reqLocale),
+          storeId ? catalogApi.getStoreById(storeId, reqLocale).catch(() => null) : Promise.resolve(null),
         ]);
         if (active) {
           setProducts(liveProds);
           setCurrentStore(storeDetail);
           setCategories([
             { id: 0, name: 'All', messageKey: 'menu.categories.all' },
-            ...liveCats.map((c: CategoryItem) => ({ id: c.id, name: c.name })),
+            ...liveCats.map((c: CategoryItem) => ({ id: c.id, name: c.name, nameI18n: c.nameI18n })),
           ]);
         }
       } catch (err) {
@@ -94,17 +119,34 @@ function MenuContent() {
     return products
       .filter((p) => {
         // Category Filter
-        const selectedCategoryName = categories.find((category) => category.id === selectedCategory)?.name;
+        const selectedCat = categories.find((category) => category.id === selectedCategory);
+        const isComboCategory = (names: (string | undefined | null)[]) =>
+          names.some((n) => {
+            const normalized = n?.trim().toLocaleLowerCase();
+            return normalized === 'combo' || normalized === 'combos';
+          });
+        const isSelectedComboCategory = Boolean(
+          selectedCat &&
+            isComboCategory([selectedCat.nameI18n?.vi, selectedCat.nameI18n?.en, selectedCat.name])
+        );
+        const isComboItem =
+          p.comboItems !== undefined ||
+          p.slug?.startsWith('combo-') ||
+          isComboCategory([p.categoryNameI18n?.vi, p.categoryNameI18n?.en, p.categoryName, p.category]);
         const matchCat =
           selectedCategory === 0 ||
           p.categoryId === selectedCategory ||
-          (selectedCategoryName?.toLocaleLowerCase() === 'combo' &&
-            p.categoryName?.toLocaleLowerCase() === 'combo');
-        // Search Term
-        const matchSearch =
-          p.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-          p.description.toLowerCase().includes(searchTerm.toLowerCase()) ||
-          (p.categoryName ?? p.category ?? '').toLowerCase().includes(searchTerm.toLowerCase());
+          (isSelectedComboCategory && isComboItem);
+        // Search Term (matches both vi and en fields + diacritic-insensitive)
+        const matchSearch = matchesBilingualSearch(
+          searchTerm,
+          p.nameI18n,
+          p.name,
+          p.descriptionI18n,
+          p.description,
+          p.categoryNameI18n,
+          p.categoryName ?? p.category,
+        );
         // Spicy Filter
         const matchSpicy =
           spicyFilter === 'ALL' || p.spicyLevel?.toString() === spicyFilter;
@@ -131,6 +173,39 @@ function MenuContent() {
     setSortOption('DEFAULT');
     setCurrentPage(1);
   };
+
+  const handleStoreChange = (nextValue: string) => {
+    const params = new URLSearchParams(searchParams.toString());
+    if (nextValue === 'ALL') {
+      params.delete('storeId');
+    } else {
+      params.set('storeId', nextValue);
+    }
+    const qs = params.toString();
+    router.replace(qs ? `/menu?${qs}` : '/menu', { scroll: false });
+  };
+
+  const storeOptions = useMemo(() => {
+    const options = [
+      { value: 'ALL', label: t("menu.storeFilter.all") },
+      ...openStores.map((s) => {
+        const sName = pickLocalized(s.nameI18n, s.name, locale);
+        return {
+          value: String(s.id),
+          label: s.isOpenNow === false
+            ? `${sName} (${t("menu.storeFilter.outsideHoursShort")})`
+            : sName,
+        };
+      }),
+    ];
+    if (storeId && currentStore && !openStores.some((s) => s.id === currentStore.id)) {
+      options.push({
+        value: String(currentStore.id),
+        label: pickLocalized(currentStore.nameI18n, currentStore.name, locale),
+      });
+    }
+    return options;
+  }, [openStores, storeId, currentStore, t, locale]);
 
   const errorMessage = hasInvalidStoreId ? t("menu.errors.invalidStoreId") : loadError;
 
@@ -185,7 +260,7 @@ function MenuContent() {
             }}
           >
             <span>
-              {currentStore ? `📍 ${currentStore.name}` : `${t("menu.storePrefix")}${storeId}`}
+              {currentStore ? `📍 ${pickLocalized(currentStore.nameI18n, currentStore.name, locale)}` : `${t("menu.storePrefix")}${storeId}`}
             </span>
             {currentStore && (
               currentStore.status === 'OPEN' ? (
@@ -239,6 +314,23 @@ function MenuContent() {
                 </span>
               )
             )}
+            <button
+              type="button"
+              onClick={() => handleStoreChange('ALL')}
+              aria-label={t("menu.storeFilter.clear")}
+              title={t("menu.storeFilter.clear")}
+              style={{
+                background: 'none',
+                border: 'none',
+                cursor: 'pointer',
+                color: '#6B6259',
+                display: 'inline-flex',
+                alignItems: 'center',
+                padding: 2,
+              }}
+            >
+              <X size={14} />
+            </button>
           </div>
         )}
       </div>
@@ -323,8 +415,19 @@ function MenuContent() {
             )}
           </div>
 
-          {/* Spicy filter & Sort */}
+          {/* Store filter, Spicy filter & Sort */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: '#6B6259' }}>
+              <Store size={16} className="text-[#8F1216]" />
+              <span>{t("menu.storeFilter.label")}</span>
+              <StyledSelect
+                value={storeId ? String(storeId) : 'ALL'}
+                onChange={handleStoreChange}
+                ariaLabel={t("menu.storeFilter.accessibleLabel")}
+                options={storeOptions}
+              />
+            </div>
+
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: '#6B6259' }}>
               <Flame size={16} className="text-[#8F1216]" />
               <span>{t("menu.spice.label")}</span>
@@ -392,8 +495,8 @@ function MenuContent() {
                   gap: 8,
                 }}
               >
-                <CategoryIcon id={cat.id} size={18} active={isActive} />
-                <span>{cat.messageKey ? t(cat.messageKey) : cat.name}</span>
+                <CategoryIcon id={cat.id} name={cat.messageKey ? 'all' : pickLocalized(cat.nameI18n, cat.name, locale)} size={18} active={isActive} />
+                <span>{cat.messageKey ? t(cat.messageKey) : pickLocalized(cat.nameI18n, cat.name, locale)}</span>
               </button>
             );
           })}

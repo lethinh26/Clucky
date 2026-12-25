@@ -1,19 +1,30 @@
 import axios, { AxiosError } from 'axios';
 import { signIn, endSession, loadSession, refreshSession, expireSession, isSessionExpired, getSessionState, type SessionUser } from './session';
 import { getBrowserLocale, getErrorMessage as resolveError, getTranslator } from '../i18n/core';
+import type { LocalizedText } from './bilingual';
 import type { StoreStatus } from '../types/store';
-import type { AdminVoucher, BannerPayload, PromoBanner, VoucherPayload } from '../types/promotion';
+import type {
+  AdminVoucher,
+  BannerPayload,
+  CreatePrintBatchPayload,
+  PromoBanner,
+  VoucherPayload,
+  VoucherPrintBatch,
+  VoucherPrintQuota,
+} from '../types/promotion';
 
 export interface ProductOptionGroup {
   id: string;
   name: string;
+  nameI18n?: LocalizedText;
   required: boolean;
-  choices: { id: string; name: string; priceAdjustment: number }[];
+  choices: { id: string; name: string; nameI18n?: LocalizedText; priceAdjustment: number }[];
 }
 
 export interface ProductTopping {
   id: string;
   name: string;
+  nameI18n?: LocalizedText;
   price: number;
 }
 
@@ -23,14 +34,18 @@ export interface Product {
   id: number;
   slug: string;
   name: string;
+  nameI18n?: LocalizedText;
   categoryId: number;
   categoryName: string;
+  categoryNameI18n?: LocalizedText;
   description: string;
+  descriptionI18n?: LocalizedText;
   basePrice: number;
   imageUrl?: string | null;
   kcal?: number | null;
   spicyLevel?: number | null;
   isActive: boolean;
+  tags?: string[];
   isAvailable?: boolean | null;
   isSoldOut?: boolean | null;
   isBestSeller?: boolean | null;
@@ -45,14 +60,16 @@ export interface Combo {
   imagePublicId?: string | null;
   id: number;
   name: string;
+  nameI18n?: LocalizedText;
   slug: string;
   description: string;
+  descriptionI18n?: LocalizedText;
   comboPrice: number;
   imageUrl?: string | null;
   startAt?: string | null;
   endAt?: string | null;
   isActive: boolean;
-  items: { id?: number; productId: number; productName: string; quantity: number; optionId?: number | null }[];
+  items: { id?: number; productId: number; productName: string; productNameI18n?: LocalizedText; quantity: number; optionId?: number | null }[];
 }
 
 export interface Store {
@@ -64,14 +81,18 @@ export interface Store {
   longitude?: number | null;
   id: number;
   name: string;
+  nameI18n?: LocalizedText;
   address: string;
   district?: string | null;
+  districtI18n?: LocalizedText | null;
   city?: string | null;
+  cityI18n?: LocalizedText | null;
   phone: string;
   openTime: string;
   closeTime: string;
   status: StoreStatus;
   deliveryArea?: string | null;
+  deliveryAreaI18n?: LocalizedText | null;
   managerId?: number;
   managerName?: string;
   isOpenNow?: boolean;
@@ -84,11 +105,16 @@ export interface InventoryItem {
   storeId: number;
   productId: number;
   productName: string;
+  productNameI18n?: LocalizedText;
   categoryName: string;
+  categoryNameI18n?: LocalizedText;
   imageUrl?: string | null;
   quantityAvailable: number;
   lowStockThreshold: number;
   isSoldOut: boolean;
+  basePrice?: number;
+  storePrice?: number | null;
+  effectivePrice?: number;
   updatedAt?: string | null;
   updatedBy?: string | null;
 }
@@ -97,6 +123,7 @@ export interface CatalogCategory {
   version?: number;
   id: number;
   name: string;
+  nameI18n?: LocalizedText;
   imageUrl?: string;
   sortOrder: number;
   isActive: boolean;
@@ -204,7 +231,7 @@ export interface AdminUser {
 
 export const usersApi = {
   list: (
-    params?: { role?: string; storeId?: number; keyword?: string },
+    params?: { role?: string; storeId?: number; keyword?: string; page?: number; size?: number },
     signal?: AbortSignal
   ) =>
     api
@@ -229,6 +256,7 @@ export interface BackendOrderItem {
   productId?: number;
   comboId?: number;
   itemName: string;
+  itemNameI18n?: LocalizedText;
   unitPrice: number;
   quantity: number;
   optionsSnapshot?: unknown;
@@ -288,6 +316,7 @@ export type ShipmentSimulationTracking = {
   version?: number;
   serverNow?: string;
   attemptNumber?: number;
+  maxAttempts?: number;
   assignedAt?: string | null;
   riderArrivalDueAt?: string | null;
   deliveryStartedAt?: string | null;
@@ -430,6 +459,19 @@ export const ordersApi = {
       }),
   getById: (id: string | number, signal?: AbortSignal) =>
     api.get<BackendOrder>(`/api/orders/${id}`, { signal }).then((r) => r.data),
+  getDashboardSummary: (storeId?: number, signal?: AbortSignal) =>
+    api
+      .get<{
+        todayOrderCount: number;
+        activeKitchenCount: number;
+        todayCancelledCount: number;
+        openRefundRequestCount: number;
+        recentOrders: BackendOrder[];
+      }>('/api/orders/dashboard-summary', {
+        params: storeId ? { storeId } : undefined,
+        signal,
+      })
+      .then((r) => r.data),
   changeCounterPaymentMethod: (id: string | number, paymentMethod: 'CASH' | 'BANK_TRANSFER' | 'SPLIT', version?: number) =>
     api.put<BackendOrder>(`/api/orders/${id}/counter/payment-method`, { paymentMethod, version }).then((r) => r.data),
   createCounterOrder: (
@@ -631,6 +673,54 @@ export const promotionsApi = {
     api.put<AdminVoucher>(`/api/promotions/vouchers/${id}`, data, { signal }).then((r) => r.data),
   deleteVoucher: (id: number | string, signal?: AbortSignal) =>
     api.delete(`/api/promotions/vouchers/${id}`, { signal }).then((r) => r.data),
+  getPrintQuota: (campaignId: number | string, storeId?: number | null, signal?: AbortSignal) =>
+    api.get<VoucherPrintQuota>(`/api/promotions/vouchers/${campaignId}/print-quota`, {
+      params: storeId ? { storeId } : undefined,
+      signal,
+    }).then((r) => r.data),
+  createPrintBatch: (campaignId: number | string, data: CreatePrintBatchPayload, signal?: AbortSignal) =>
+    api.post<VoucherPrintBatch>(`/api/promotions/vouchers/${campaignId}/print-batches`, data, { signal }).then((r) => r.data),
+  listPrintBatches: (
+    params?: { campaignId?: number; storeId?: number; status?: string; lang?: string },
+    signal?: AbortSignal
+  ) => api.get<VoucherPrintBatch[]>('/api/promotions/vouchers/print-batches', { params, signal }).then((r) => r.data),
+  revokePrintBatch: (batchId: number | string, reason?: string, signal?: AbortSignal) =>
+    api.post<VoucherPrintBatch>(`/api/promotions/vouchers/print-batches/${batchId}/revoke`, { reason }, { signal }).then((r) => r.data),
+  downloadPrintBatchPdf: async (batchId: number | string, signal?: AbortSignal): Promise<ReportExportResult> => {
+    try {
+      const response = await api.get<Blob>(`/api/promotions/vouchers/print-batches/${batchId}/pdf`, {
+        signal,
+        responseType: 'blob',
+        timeout: 30000,
+      });
+      const blob = response.data;
+      const headers = response.headers as Record<string, unknown> | undefined;
+      const rawContentType = String(headers?.['content-type'] ?? blob?.type ?? '').toLowerCase();
+      if (!blob || blob.size === 0) {
+        throw { code: 'UPSTREAM_ERROR' };
+      }
+      if (rawContentType.includes('application/json')) {
+        try {
+          const parsed = JSON.parse(await blob.text());
+          throw { response: { status: response.status, data: parsed } };
+        } catch (jsonErr) {
+          if ((jsonErr as { response?: unknown })?.response) throw jsonErr;
+          throw { code: 'UPSTREAM_ERROR' };
+        }
+      }
+      const filename = parseDownloadFilename(
+        headers?.['content-disposition'],
+        `clucky-vouchers-batch-${batchId}.pdf`
+      );
+      return {
+        blob,
+        filename,
+        contentType: rawContentType || 'application/pdf',
+      };
+    } catch (error) {
+      return decodeBlobError(error);
+    }
+  },
   listBanners: (
     params?: { position?: string; isActive?: boolean; keyword?: string },
     signal?: AbortSignal
@@ -716,8 +806,8 @@ export const catalogApi = {
   },
   listCategories: () =>
     api.get<CatalogCategory[]>('/api/catalog/categories').then((r) => r.data),
-  listCombos: (activeOnly?: boolean, signal?: AbortSignal) =>
-    api.get<Combo[]>('/api/catalog/combos', { params: { activeOnly }, signal }).then((r) => r.data),
+  listCombos: (activeOnly?: boolean, signal?: AbortSignal, storeId?: number) =>
+    api.get<Combo[]>('/api/catalog/combos', { params: { activeOnly, ...(storeId ? { storeId } : {}) }, signal }).then((r) => r.data),
   createCombo: (data: Partial<Combo>) =>
     api.post<Combo>('/api/catalog/combos', data).then((r) => r.data),
   updateCombo: (id: number, data: Partial<Combo>) =>
@@ -751,20 +841,45 @@ export const storesApi = {
     api.get<Store[]>('/api/stores', { params: { activeOnly }, signal }).then((r) => r.data),
   get: (id: number) =>
     api.get<Store>(`/api/stores/${id}`).then((r) => r.data),
-  create: (data: Partial<Store>, idempotencyKey: string) =>
+  create: (data: Partial<Store> | Record<string, unknown>, idempotencyKey: string) =>
     api.post<Store>('/api/stores', data, { headers: { 'Idempotency-Key': idempotencyKey } }).then((r) => r.data),
-  update: (id: number, data: Partial<Store>) =>
+  update: (id: number, data: Partial<Store> | Record<string, unknown>) =>
     api.put<Store>(`/api/stores/${id}`, data).then((r) => r.data),
   delete: (id: number) =>
     api.delete(`/api/stores/${id}`).then((r) => r.data),
-  updateOperation: (id: number, data: { openTime?: string; closeTime?: string; status?: string; phone?: string; latitude?: number | null; longitude?: number | null; deliveryArea?: string; lowStockThreshold?: number }) =>
+  updateOperation: (id: number, data: { expectedVersion?: number; openTime?: string; closeTime?: string; status?: string; phone?: string; latitude?: number | null; longitude?: number | null; deliveryArea?: string | LocalizedText; lowStockThreshold?: number }) =>
     api.put<Store>(`/api/stores/${id}/operation`, data).then((r) => r.data),
 };
 
 /* ---------- Inventory & Availability ---------- */
+export interface InventoryAlertItem {
+  storeId: number;
+  storeName: string;
+  storeNameI18n?: LocalizedText | null;
+  productId: number;
+  productName: string;
+  productNameI18n?: LocalizedText | null;
+  quantityAvailable: number;
+  lowStockThreshold: number;
+  isSoldOut: boolean;
+}
+
+export interface InventoryAlertSummaryResponse {
+  lowStockCount: number;
+  outOfStockCount: number;
+  alerts: InventoryAlertItem[];
+}
+
 export const inventoryApi = {
   getStoreInventory: (storeId: number) =>
     api.get<InventoryItem[]>(`/api/stores/${storeId}/inventory`).then((r) => r.data),
+  getAlerts: (storeId?: number, signal?: AbortSignal) =>
+    api
+      .get<InventoryAlertSummaryResponse>('/api/stores/inventory/alerts', {
+        params: storeId ? { storeId } : undefined,
+        signal,
+      })
+      .then((r) => r.data),
   updateInventory: (storeId: number, productId: number, data: { quantityAvailable?: number; isSoldOut?: boolean; expectedVersion?: number }) =>
     api.put<InventoryItem>(`/api/stores/${storeId}/inventory/${productId}`, data).then((r) => r.data),
   updateStoreThreshold: (storeId: number, threshold: number, expectedVersion?: number) =>
@@ -778,6 +893,9 @@ export interface BackendBankTransaction {
   id: number;
   bankTxId: string;
   bankAccount: string;
+  bank?: string;
+  status?: string;
+  direction?: string;
   amount: number;
   content: string;
   receivedAt: string;
@@ -941,7 +1059,7 @@ export const paymentsApi = {
   listBankTransactions: async (storeId?: number, date?: string, signal?: AbortSignal) => {
     const start = date ? new Date(`${date}T00:00:00+07:00`) : null;
     const end = start ? new Date(start.getTime() + 86_400_000) : null;
-    type Row = { id: string; transactionId: string; maskedAccount: string;
+    type Row = { id: string; transactionId: string; maskedAccount: string; bank?: string; status?: string; direction?: string;
       amount: number; content: string; receivedAt: string; matchedOrderCode?: string | null };
     const rows: Row[] = [];
     for (let page = 0; ; page++) {
@@ -951,7 +1069,8 @@ export const paymentsApi = {
       if (page + 1 >= response.data.page.totalPages || response.data.page.content.length === 0) break;
     }
     return rows.map(row => ({ id: Number(row.id), bankTxId: row.transactionId,
-      bankAccount: row.maskedAccount, amount: row.amount, content: row.content,
+      bankAccount: row.maskedAccount, bank: row.bank, status: row.status, direction: row.direction,
+      amount: row.amount, content: row.content,
       receivedAt: row.receivedAt, matchedOrderCode: row.matchedOrderCode }));
   },
   listReceipts: (storeId?: number, signal?: AbortSignal) =>
@@ -1092,6 +1211,64 @@ export interface DashboardReportResponse {
   revenueEventPolicy?: string;
   lastUpdatedAt?: string | null;
   generatedAt: string;
+  previousPeriodRevenue?: number;
+  previousPeriodOrderCount?: number;
+  periodDiscountAmount?: number;
+  periodPointsAmount?: number;
+  periodCancelledOrderCount?: number;
+  periodCancelledAmount?: number;
+  periodDeliveryOrderCount?: number;
+  periodPickupOrderCount?: number;
+  periodWebOrderCount?: number;
+  periodCounterOrderCount?: number;
+}
+
+export interface ItemRevenueEntry {
+  itemType: 'PRODUCT' | 'COMBO' | string;
+  itemRefId: number;
+  itemName: string;
+  itemNameI18n?: LocalizedText | null;
+  quantitySold: number;
+  orderCount: number;
+  grossRevenue: number;
+  allocatedNetRevenue: number;
+  revenueSharePct: number;
+  storeCount: number;
+}
+
+export interface ItemRevenueReportResponse {
+  storeId: number | null;
+  from: string;
+  to: string;
+  itemTypeFilter: string;
+  sortBy: string;
+  totalGrossRevenue: number;
+  totalAllocatedNetRevenue: number;
+  totalQuantitySold: number;
+  totalDistinctItems: number;
+  items: ItemRevenueEntry[];
+}
+
+export interface StoreItemMetric {
+  storeId: number;
+  quantitySold: number;
+  orderCount: number;
+  grossRevenue: number;
+  allocatedNetRevenue: number;
+  sharePct: number;
+}
+
+export interface ItemStoreComparisonResponse {
+  itemType: 'PRODUCT' | 'COMBO' | string;
+  itemRefId: number;
+  itemName: string;
+  itemNameI18n?: LocalizedText | null;
+  from: string;
+  to: string;
+  totalQuantitySold: number;
+  totalGrossRevenue: number;
+  totalAllocatedNetRevenue: number;
+  stores: StoreItemMetric[];
 }
 
 export interface RevenueReportResponse {
@@ -1142,6 +1319,67 @@ async function decodeBlobError(error: unknown): Promise<never> {
   throw error;
 }
 
+async function downloadBlobReport(
+  endpoint: string,
+  params: Record<string, unknown>,
+  format: 'xlsx' | 'pdf',
+  fallbackFilename: string,
+  signal?: AbortSignal
+): Promise<ReportExportResult> {
+  try {
+    const response = await api.get<Blob>(endpoint, {
+      params,
+      signal,
+      responseType: 'blob',
+      timeout: 30000,
+    });
+    const blob = response.data;
+    const headers = response.headers as Record<string, unknown> | undefined;
+    const rawContentType = String(
+      headers?.['content-type'] ?? blob?.type ?? ''
+    ).toLowerCase();
+    const expectedPrefix =
+      format === 'xlsx'
+        ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        : 'application/pdf';
+
+    if (!blob || blob.size === 0) {
+      throw { code: 'UPSTREAM_ERROR' };
+    }
+
+    if (rawContentType.includes('application/json')) {
+      try {
+        const parsed = JSON.parse(await blob.text());
+        throw { response: { status: response.status, data: parsed } };
+      } catch (jsonErr) {
+        if ((jsonErr as { response?: unknown })?.response) throw jsonErr;
+        throw { code: 'UPSTREAM_ERROR' };
+      }
+    }
+
+    if (
+      rawContentType &&
+      !rawContentType.includes(expectedPrefix) &&
+      !rawContentType.includes('application/octet-stream')
+    ) {
+      throw { code: 'UPSTREAM_ERROR' };
+    }
+
+    const filename = parseDownloadFilename(
+      headers?.['content-disposition'],
+      fallbackFilename
+    );
+
+    return {
+      blob,
+      filename,
+      contentType: rawContentType || expectedPrefix,
+    };
+  } catch (error) {
+    return decodeBlobError(error);
+  }
+}
+
 export const reportsApi = {
   getDashboard: (
     params?: { storeId?: number; from?: string; to?: string },
@@ -1157,64 +1395,55 @@ export const reportsApi = {
     api
       .get<RevenueReportResponse>('/api/reports/revenue', { params, signal })
       .then((r) => r.data),
+  getItemRevenue: (
+    params?: {
+      storeId?: number;
+      from?: string;
+      to?: string;
+      itemType?: 'ALL' | 'PRODUCT' | 'COMBO';
+      sortBy?: 'revenue' | 'quantity';
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) =>
+    api
+      .get<ItemRevenueReportResponse>('/api/reports/items', { params, signal })
+      .then((r) => r.data),
+  getItemStoreComparison: (
+    itemType: 'PRODUCT' | 'COMBO' | string,
+    itemRefId: number,
+    params?: { storeId?: number; from?: string; to?: string },
+    signal?: AbortSignal
+  ) =>
+    api
+      .get<ItemStoreComparisonResponse>(
+        `/api/reports/items/${encodeURIComponent(itemType)}/${itemRefId}/stores`,
+        { params, signal }
+      )
+      .then((r) => r.data),
+  backfillItems: () =>
+    api.post<{ processedOrders: number }>('/api/reports/items/backfill').then((r) => r.data),
   exportReport: async (
     params: { format: 'xlsx' | 'pdf'; storeId?: number; from?: string; to?: string },
     signal?: AbortSignal
   ): Promise<ReportExportResult> => {
-    try {
-      const response = await api.get<Blob>('/api/reports/export', {
-        params,
-        signal,
-        responseType: 'blob',
-        timeout: 30000,
-      });
-      const blob = response.data;
-      const headers = response.headers as Record<string, unknown> | undefined;
-      const rawContentType = String(
-        headers?.['content-type'] ?? blob?.type ?? ''
-      ).toLowerCase();
-      const expectedPrefix =
-        params.format === 'xlsx'
-          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-          : 'application/pdf';
-
-      if (!blob || blob.size === 0) {
-        throw { code: 'UPSTREAM_ERROR' };
-      }
-
-      if (rawContentType.includes('application/json')) {
-        try {
-          const parsed = JSON.parse(await blob.text());
-          throw { response: { status: response.status, data: parsed } };
-        } catch (jsonErr) {
-          if ((jsonErr as { response?: unknown })?.response) throw jsonErr;
-          throw { code: 'UPSTREAM_ERROR' };
-        }
-      }
-
-      if (
-        rawContentType &&
-        !rawContentType.includes(expectedPrefix) &&
-        !rawContentType.includes('application/octet-stream')
-      ) {
-        throw { code: 'UPSTREAM_ERROR' };
-      }
-
-      const storePart = params.storeId ? `store${params.storeId}` : 'all-stores';
-      const fallbackFilename = `revenue-report-${storePart}-${params.from ?? 'start'}-${params.to ?? 'end'}.${params.format}`;
-      const filename = parseDownloadFilename(
-        headers?.['content-disposition'],
-        fallbackFilename
-      );
-
-      return {
-        blob,
-        filename,
-        contentType: rawContentType || expectedPrefix,
-      };
-    } catch (error) {
-      return decodeBlobError(error);
-    }
+    const storePart = params.storeId ? `store${params.storeId}` : 'all-stores';
+    const fallbackFilename = `revenue-report-${storePart}-${params.from ?? 'start'}-${params.to ?? 'end'}.${params.format}`;
+    return downloadBlobReport('/api/reports/export', params, params.format, fallbackFilename, signal);
+  },
+  exportItemReport: async (
+    params: {
+      format: 'xlsx' | 'pdf';
+      storeId?: number;
+      from?: string;
+      to?: string;
+      itemType?: 'ALL' | 'PRODUCT' | 'COMBO';
+    },
+    signal?: AbortSignal
+  ): Promise<ReportExportResult> => {
+    const storePart = params.storeId ? `store${params.storeId}` : 'all-stores';
+    const fallbackFilename = `item-revenue-report-${storePart}-${params.from ?? 'start'}-${params.to ?? 'end'}.${params.format}`;
+    return downloadBlobReport('/api/reports/items/export', params, params.format, fallbackFilename, signal);
   },
 };
 

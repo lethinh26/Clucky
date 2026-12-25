@@ -12,7 +12,7 @@ type Coordinate = [number, number];
 
 export interface TrackingResponse {
   orderId: number;
-  status: "CREATED" | "ASSIGNED" | "PICKED_UP" | "SHIPPING" | "DELIVERED" | "FAILED";
+  status: "CREATED" | "ASSIGNED" | "PICKED_UP" | "SHIPPING" | "DELIVERED" | "FAILED" | "CANCELLED";
   phase?: string | null;
   simulationMode?: string;
   serverNow: string;
@@ -42,42 +42,85 @@ export function MockDeliveryTracking({ orderId, active, onTrackingUpdate }: {
   const [serverOffset, setServerOffset] = useState(0);
 
   useEffect(() => {
-    let active = true;
+    if (!active) return;
+    let mounted = true;
     const controller = new AbortController();
     let pollTimer: number | undefined;
+    let inFlight = false;
+    let stopped = false;
+    let failures = 0;
+
+    const schedule = (delay: number) => {
+      if (!mounted || stopped || document.hidden) return;
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      pollTimer = window.setTimeout(() => void load(), delay);
+    };
+
     const load = async () => {
+      if (!mounted || stopped || inFlight || document.hidden) return;
+      inFlight = true;
+      let nextDelay = 1500;
       try {
         const response = await request<TrackingResponse>(
           `/api/shipping/shipments/${encodeURIComponent(orderId)}/tracking`,
           { signal: controller.signal },
         );
-        if (!active) return;
+        if (!mounted) return;
+        failures = 0;
         setTracking(response);
         onTrackingUpdate?.(response);
         if (Number.isFinite(Date.parse(response.serverNow))) {
           setServerOffset(Date.parse(response.serverNow) - Date.now());
         }
         setError("");
+        const terminal = response.status === "DELIVERED"
+          || response.status === "CANCELLED"
+          || (response.status === "FAILED" && response.resolution === "CLOSED_UNDELIVERABLE");
+        if (terminal) stopped = true;
       } catch (caught) {
-        if (!active) return;
+        if (!mounted || controller.signal.aborted) return;
         const status = (caught as { status?: number }).status;
-        if (status !== 404) setError(t("shipping.tracking.progressUnavailable"));
+        if (status === 401 || status === 403 || status === 404) {
+          stopped = true;
+          if (status !== 404) setError(t("shipping.tracking.progressUnavailable"));
+        } else {
+          failures += 1;
+          nextDelay = Math.min(30_000, 1500 * 2 ** failures);
+          setError(t("shipping.tracking.progressUnavailable"));
+        }
       } finally {
-        // Start the next request only once this one settles; slow responses cannot rewind tracking.
-        if (active) pollTimer = window.setTimeout(() => void load(), 1500);
+        inFlight = false;
+        schedule(nextDelay);
       }
     };
-    void load();
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (pollTimer !== undefined) {
+          window.clearTimeout(pollTimer);
+          pollTimer = undefined;
+        }
+      } else if (!stopped && !inFlight) {
+        void load();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    if (!document.hidden) void load();
     return () => {
-      active = false;
+      mounted = false;
+      stopped = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
       controller.abort();
       if (pollTimer !== undefined) window.clearTimeout(pollTimer);
     };
-  }, [orderId, t, onTrackingUpdate]);
+  }, [active, orderId, t, onTrackingUpdate]);
 
   useEffect(() => {
     if (!active) return;
-    const ticker = window.setInterval(() => setClock(Date.now()), 100);
+    const ticker = window.setInterval(() => {
+      if (!document.hidden) setClock(Date.now());
+    }, 100);
     return () => window.clearInterval(ticker);
   }, [active]);
 
